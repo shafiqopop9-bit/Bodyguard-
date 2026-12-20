@@ -1,8 +1,6 @@
 // SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MT)
-// Uses standard ScriptHookV SDK extern "C" ABI:
-//   scriptRegister, nativeInit, nativePush64, nativeCall
-// Wait uses native WAIT (0x4EDE34FBADD967A6), NOT scriptWait.
-// No auto-spawn. F5 opens/closes Smart Bodyguard Menu.
+// Fixed: resolves mangled ScriptHookV keyboardHandlerRegister so on-screen F5 works.
+// No auto-spawn. F5 / F1 / F8 / Num5 / Num0 / Controller Y or D-Pad Right opens menu.
 
 #include <windows.h>
 #include <cstdint>
@@ -16,7 +14,6 @@
 
 typedef UINT64* PUINT64;
 
-// Standard ScriptHookV SDK declarations (unmangled C ABI)
 extern "C" {
     __declspec(dllimport) void scriptRegister(HMODULE module, void(*LP_SCRIPT_MAIN)());
     __declspec(dllimport) void nativeInit(UINT64 hash);
@@ -27,10 +24,14 @@ extern "C" {
 typedef void (*KeyboardHandler)(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now);
 typedef void (*keyboardReg_t)(KeyboardHandler);
-
+typedef void (*keyboardUnreg_t)(KeyboardHandler);
 typedef int (*worldGetAllPeds_t)(int*, int);
-static worldGetAllPeds_t g_worldGetAllPeds = nullptr;
+
+static HMODULE g_hinst = nullptr;
 static keyboardReg_t g_kbRegister = nullptr;
+static keyboardUnreg_t g_kbUnregister = nullptr;
+static worldGetAllPeds_t g_worldGetAllPeds = nullptr;
+static bool g_kbRegistered = false;
 
 static volatile bool g_keyPressed[256] = {};
 
@@ -82,7 +83,6 @@ static R invoke(uint32_t hash, Args... args) {
     }
 }
 
-// Native WAIT (ScriptHookV standard wait)
 static void waitMs(DWORD ms) {
     invoke<void>(0x4EDE34FBADD967A6ULL, (int)ms);
 }
@@ -121,9 +121,13 @@ static bool ctrlPressed(int ctrl) {
 
 static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now) {
-    (void)repeats; (void)scan_code; (void)is_extended; (void)is_with_alt;
+    (void)repeats; (void)is_extended; (void)is_with_alt;
     if (key < 256 && !was_down_before && !is_up_now) {
         g_keyPressed[key] = true;
+    }
+    // Extra safety: F5 scan code is 0x3F
+    if (scan_code == 0x3F && !was_down_before && !is_up_now) {
+        g_keyPressed[VK_F5] = true;
     }
 }
 
@@ -302,27 +306,30 @@ static void drawText(const char* text, float x, float y, float scale,
 
 static void drawMenu() {
     static int lastNotify = 0;
+    static int lastIdx = -1;
     int now = invoke<int>(joaat("GET_GAME_TIMER"));
-    if (now - lastNotify > 1000) {
+    if (now - lastNotify > 400 || lastIdx != g_menuIndex) {
         lastNotify = now;
+        lastIdx = g_menuIndex;
         char msg[160];
         std::snprintf(msg, sizeof msg,
-            "MENU %d/7: Spawn|Clear|Respawn|Escort|Invinc|Kill|Close [F9 Spawn, F10 Clear]",
+            "MENU %d/7: Spawn|Clear|Respawn|Escort|Invinc|Kill|Close  [Num8/2 Move, Num5 Select, Num0 Close]",
             g_menuIndex + 1);
         notify(msg);
     }
 
-    const float x = 0.45f, w = 0.52f, top = 0.14f, rowH = 0.045f;
+    // Left-side placement so it's visible even with the port's center keyboard overlay open
+    const float x = 0.26f, w = 0.44f, top = 0.10f, rowH = 0.042f;
     const int itemCount = 7;
 
-    invoke<void>(joaat("DRAW_RECT"), x, top + 0.02f, w, 0.055f, 20, 80, 160, 245, false);
-    drawText("SMART BODYGUARD MENU", x, top, 0.46f, 255, 255, 255, 255, true);
-    invoke<void>(joaat("DRAW_RECT"), x, top + 0.05f + (itemCount * rowH) / 2.0f,
-                 w, itemCount * rowH + 0.06f, 0, 0, 0, 210, false);
+    invoke<void>(joaat("DRAW_RECT"), x, top + 0.02f, w, 0.05f, 20, 80, 160, 245, false);
+    drawText("SMART BODYGUARD MENU", x, top, 0.42f, 255, 255, 255, 255, true);
+    invoke<void>(joaat("DRAW_RECT"), x, top + 0.045f + (itemCount * rowH) / 2.0f,
+                 w, itemCount * rowH + 0.055f, 0, 0, 0, 215, false);
 
     char b2[64], b3[64], b4[64], b5[64];
     const char* labels[7];
-    labels[0] = "Spawn 8 Bodyguards + Escort Car";
+    labels[0] = "Spawn 8 Bodyguards + Escort";
     labels[1] = "Clear Bodyguards";
     std::snprintf(b2, sizeof b2, "Auto-Respawn: %s", g_autoRespawn ? "ON" : "OFF");
     labels[2] = b2;
@@ -335,18 +342,18 @@ static void drawMenu() {
     labels[6] = "Close Menu";
 
     for (int i = 0; i < itemCount; ++i) {
-        float iy = top + 0.085f + i * rowH;
+        float iy = top + 0.075f + i * rowH;
         if (i == g_menuIndex) {
-            invoke<void>(joaat("DRAW_RECT"), x, iy + 0.015f, w - 0.02f, rowH - 0.005f,
+            invoke<void>(joaat("DRAW_RECT"), x, iy + 0.014f, w - 0.02f, rowH - 0.005f,
                          255, 200, 0, 235, false);
-            drawText(labels[i], x, iy, 0.34f, 0, 0, 0, 255, true);
+            drawText(labels[i], x, iy, 0.30f, 0, 0, 0, 255, true);
         } else {
-            drawText(labels[i], x, iy, 0.34f, 255, 255, 255, 255, true);
+            drawText(labels[i], x, iy, 0.30f, 255, 255, 255, 255, true);
         }
     }
 
-    drawText("F5: Menu | Up/Down: Move | Enter: Select | Backspace/Esc: Close | F9: Spawn | F10: Clear",
-             x, top + 0.11f + itemCount * rowH, 0.19f, 215, 215, 215, 255, true);
+    drawText("F5: Menu | Num8/Num2: Move | Num5: Select | Num0: Close | F9: Spawn | F10: Clear",
+             x, top + 0.10f + itemCount * rowH, 0.17f, 215, 215, 215, 255, true);
 }
 
 static void handleMenuSelect(int player) {
@@ -512,8 +519,15 @@ static void slowTick(int player, int now) {
     }
 }
 
+static void RegisterKeyboardIfNeeded() {
+    if (g_kbRegistered || !g_kbRegister) return;
+    g_kbRegister(OnKeyboardMessage);
+    g_kbRegistered = true;
+}
+
 static void ScriptMain() {
     initOffsets();
+    RegisterKeyboardIfNeeded();
 
     int player = 0;
     while (true) {
@@ -547,20 +561,25 @@ static void ScriptMain() {
     while (true) {
         int now = invoke<int>(joaat("GET_GAME_TIMER"));
 
-        // F5 = Menu toggle (also F1 / F8 / Num5 / Num0 / Controller Y)
+        // Toggle menu: F5 / F1 / F8 / Num5 / Num0 / Controller Y / D-Pad Right
         bool toggle = keyEdge(VK_F5) || keyEdge(VK_F1) || keyEdge(VK_F8)
             || keyEdge(VK_NUMPAD5) || keyEdge(VK_NUMPAD0);
 
         static bool yPrev = false;
-        bool yNow = ctrlPressed(192) || ctrlPressed(204);
+        bool yNow = ctrlPressed(192) || ctrlPressed(204) || ctrlPressed(23) || ctrlPressed(75);
         if (yNow && !yPrev) toggle = true;
         yPrev = yNow;
+
+        static bool dpadRightPrev = false;
+        bool dpadRightNow = ctrlPressed(175);
+        if (dpadRightNow && !dpadRightPrev) toggle = true;
+        dpadRightPrev = dpadRightNow;
 
         if (toggle) {
             g_menuOpen = !g_menuOpen;
             if (g_menuOpen) {
                 g_menuIndex = 0;
-                notify("Smart Bodyguard MENU OPEN - Up/Down = move, Enter = select, Backspace/Esc = close");
+                notify("Smart Bodyguard MENU OPEN (Num8/2 Move, Num5 Select, Num0 Close)");
             } else {
                 notify("Smart Bodyguard MENU CLOSED");
             }
@@ -602,18 +621,40 @@ static void ScriptMain() {
     }
 }
 
+static void ResolveScriptHookV() {
+    HMODULE shv = GetModuleHandleA("ScriptHookV.dll");
+    if (!shv) shv = GetModuleHandleA("ScriptHookV");
+
+    if (shv) {
+        g_kbRegister = (keyboardReg_t)GetProcAddress(shv, "?keyboardHandlerRegister@@YAXP6AXKGEHHHH@Z@Z");
+        if (!g_kbRegister)
+            g_kbRegister = (keyboardReg_t)GetProcAddress(shv, "keyboardHandlerRegister");
+
+        g_kbUnregister = (keyboardUnreg_t)GetProcAddress(shv, "?keyboardHandlerUnregister@@YAXP6AXKGEHHHH@Z@Z");
+        if (!g_kbUnregister)
+            g_kbUnregister = (keyboardUnreg_t)GetProcAddress(shv, "keyboardHandlerUnregister");
+
+        g_worldGetAllPeds = (worldGetAllPeds_t)GetProcAddress(shv, "?worldGetAllPeds@@YAHPEAHH@Z");
+        if (!g_worldGetAllPeds)
+            g_worldGetAllPeds = (worldGetAllPeds_t)GetProcAddress(shv, "worldGetAllPeds");
+    }
+}
+
 BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hInstance);
+        g_hinst = hInstance;
 
-        HMODULE shv = GetModuleHandleA("ScriptHookV.dll");
-        if (shv) {
-            g_worldGetAllPeds = (worldGetAllPeds_t)GetProcAddress(shv, "worldGetAllPeds");
-            g_kbRegister = (keyboardReg_t)GetProcAddress(shv, "keyboardHandlerRegister");
-        }
-
+        ResolveScriptHookV();
         scriptRegister(hInstance, ScriptMain);
-        if (g_kbRegister) g_kbRegister(OnKeyboardMessage);
+
+        if (g_kbRegister) {
+            g_kbRegister(OnKeyboardMessage);
+            g_kbRegistered = true;
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_kbUnregister && g_kbRegistered)
+            g_kbUnregister(OnKeyboardMessage);
     }
     return TRUE;
 }
