@@ -1,6 +1,6 @@
 // SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MT)
-// No auto-spawn. F5 opens Smart Bodyguard Menu.
-// Dynamic ScriptHookV resolution (MSVC-mangled names, same as TrainerV/MenyooSP).
+// No auto-spawn. F5 / F1 / F8 / Num5 / Num0 / Controller Y = menu toggle.
+// Logs every step to SmartBodyguard_log.txt next to the .asi.
 
 #include <windows.h>
 #include <cstdint>
@@ -133,11 +133,19 @@ static bool keyEdge(int vk) {
     return pressed || consumeKey(vk);
 }
 
+static bool ctrlPressed(int ctrl) {
+    return invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, ctrl)
+        || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 0, ctrl);
+}
+
 static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now) {
     (void)repeats; (void)scan_code; (void)is_extended; (void)is_with_alt;
     if (key < 256 && !was_down_before && !is_up_now) {
         g_keyPressed[key] = true;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "KeyboardHandler key=%lu", (unsigned long)key);
+        logLine(buf);
     }
 }
 
@@ -155,7 +163,6 @@ static bool g_menuOpen = false;
 static int g_menuIndex = 0;
 static int g_lastSlow = 0;
 static int g_lastEscortTask = 0;
-static bool g_spawnedOnce = false;
 
 static bool isGuard(int ped) {
     for (int i = 0; i < MAX_GUARDS; ++i)
@@ -318,7 +325,7 @@ static void drawText(const char* text, float x, float y, float scale,
 static void drawMenu() {
     static int lastNotify = 0;
     int now = invoke<int>(joaat("GET_GAME_TIMER"));
-    if (now - lastNotify > 1500) {
+    if (now - lastNotify > 300) {
         lastNotify = now;
         char msg[160];
         std::snprintf(msg, sizeof msg,
@@ -538,8 +545,8 @@ static void ScriptLoop() {
     }
 
     notify("Smart Bodyguard: Loaded (F5 = Menu)");
+    logLine("Notify shown; waiting for F5");
 
-    // Preload models but DO NOT auto-spawn
     const char* models[] = {
         "s_m_y_blackops_01",
         "s_m_y_swat_01",
@@ -563,25 +570,37 @@ static void ScriptLoop() {
     while (true) {
         int now = invoke<int>(joaat("GET_GAME_TIMER"));
 
-        // F5 = menu open/close
-        if (keyEdge(VK_F5)) {
+        // F5 / F1 / F8 / Num5 / Num0 = menu toggle
+        bool toggle = keyEdge(VK_F5) || keyEdge(VK_F1) || keyEdge(VK_F8)
+            || keyEdge(VK_NUMPAD5) || keyEdge(VK_NUMPAD0);
+
+        bool yNow = ctrlPressed(192) || ctrlPressed(204);
+        static bool yPrev = false;
+        if (yNow && !yPrev) toggle = true;
+        yPrev = yNow;
+
+        if (toggle) {
             g_menuOpen = !g_menuOpen;
             if (g_menuOpen) {
                 g_menuIndex = 0;
                 notify("Smart Bodyguard MENU OPEN - Up/Down = move, Enter = select, Backspace/Esc = close");
+                logLine("MENU OPENED");
             } else {
                 notify("Smart Bodyguard MENU CLOSED");
+                logLine("MENU CLOSED");
             }
         }
 
         if (keyEdge(VK_F9)) {
             spawnMissing(player);
             notify("Smart Bodyguard: Spawn 8 (F9)");
+            logLine("F9 spawn");
         }
         if (keyEdge(VK_F10)) {
             clearAll();
             g_autoRespawn = false;
             notify("Smart Bodyguard: Cleared (F10)");
+            logLine("F10 clear");
         }
 
         if (g_menuOpen) {
