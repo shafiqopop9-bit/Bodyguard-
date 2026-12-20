@@ -20,10 +20,21 @@ jobs:
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Create ScriptHookV import library (unmangled C ABI)
+        shell: cmd
+        run: |
+          echo LIBRARY ScriptHookV.dll> ScriptHookV.def
+          echo EXPORTS>> ScriptHookV.def
+          echo   scriptRegister>> ScriptHookV.def
+          echo   nativeInit>> ScriptHookV.def
+          echo   nativePush64>> ScriptHookV.def
+          echo   nativeCall>> ScriptHookV.def
+          lib /def:ScriptHookV.def /out:ScriptHookV.lib /machine:x64
+
       - name: Compile SmartBodyguard.asi
         shell: cmd
         run: |
-          cl /LD /O2 /std:c++17 /EHsc /MT /D_WINDLL src\main.cpp /link user32.lib /OUT:SmartBodyguard.asi
+          cl /LD /O2 /std:c++17 /EHsc /MT /D_WINDLL src\main.cpp /link /LIBPATH:. ScriptHookV.lib user32.lib /OUT:SmartBodyguard.asi
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -37,4 +48,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add SmartBodyguard.asi
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi (no auto-spawn, F5 menu) [skip ci]" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi (WAIT native, no scriptWait) [skip ci]" && git push)
