@@ -1,7 +1,7 @@
 
-// SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MD, ScriptHookV direct import)
-// Same registration pattern as MenyooSP:
-// DllMain -> scriptRegister + scriptRegisterAdditionalThread + keyboardHandlerRegister.
+// SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MD, MenyooSP-style)
+// Uses keyboardHandlerRegister so on-screen F5/F9/F10/Enter/Backspace/Esc work.
+// Auto-spawns 8 bodyguards + escort Granger on load.
 
 #include <windows.h>
 #include <cstdint>
@@ -14,13 +14,11 @@
 #pragma comment(lib, "user32.lib")
 
 typedef UINT64* PUINT64;
-
 typedef void (*KeyboardHandler)(DWORD key, WORD repeats, BYTE scan_code,
     BYTE is_extended, BYTE is_with_alt, BYTE is_with_ctrl, BYTE is_with_shift);
 
 extern "C" {
     __declspec(dllimport) void scriptRegister(HMODULE module, void(*LP_SCRIPT_MAIN)());
-    __declspec(dllimport) void scriptRegisterAdditionalThread(HMODULE module, void(*LP_SCRIPT_MAIN)());
     __declspec(dllimport) void scriptUnregister(HMODULE module);
     __declspec(dllimport) void scriptWait(DWORD time);
     __declspec(dllimport) void nativeInit(UINT64 hash);
@@ -33,10 +31,11 @@ extern "C" {
 
 struct Vec3 { float x, y, z; };
 
-static void ThreadBodyguardMain();
-static void ThreadDummy();
+static void ScriptMain();
 static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
     BYTE is_extended, BYTE is_with_alt, BYTE is_with_ctrl, BYTE is_with_shift);
+
+static volatile bool g_keyPressed[256] = {};
 
 static uint64_t joaat(const char* s) {
     uint32_t h = 0;
@@ -83,13 +82,23 @@ static float dist3(const Vec3& a, const Vec3& b) {
     return std::sqrt(dx*dx + dy*dy + dz*dz);
 }
 
-static bool keyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
-static bool keyEdge(int vk, bool& prev) {
-    bool d = keyDown(vk); bool r = d && !prev; prev = d; return r;
+static bool consumeKey(int vk) {
+    if (vk >= 0 && vk < 256 && g_keyPressed[vk]) {
+        g_keyPressed[vk] = false;
+        return true;
+    }
+    return false;
 }
+
 static bool ctrlPressed(int ctrl) {
     return invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, ctrl)
         || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 0, ctrl);
+}
+
+static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE, BYTE, BYTE, BYTE, BYTE) {
+    if (key < 256 && repeats <= 1) {
+        g_keyPressed[key] = true;
+    }
 }
 
 static const int MAX_GUARDS = 8;
@@ -274,7 +283,7 @@ static void drawMenu() {
             drawText(labels[i], x, iy, 0.34f, 255, 255, 255, 255, true);
         }
     }
-    drawText("Space/Y: Menu | Up/Down: Move | Enter/A: Select | Backspace/Esc/B: Close | F9: Spawn | F10: Clear",
+    drawText("F5/Y: Menu | Up/Down: Move | Enter/A: Select | Backspace/Esc/B: Close | F9: Spawn | F10: Clear",
              x, top + 0.11f + itemCount * rowH, 0.20f, 215, 215, 215, 255, true);
 }
 
@@ -420,7 +429,7 @@ static void slowTick(int player, int now) {
     }
 }
 
-static void ThreadBodyguardMain() {
+static void ScriptMain() {
     initOffsets();
 
     int player = 0;
@@ -455,29 +464,21 @@ static void ThreadBodyguardMain() {
     g_menuOpen = true;
     g_menuIndex = 0;
 
-    bool prevSpace = false, prevF9 = false, prevF10 = false;
-    bool prevUp = false, prevDown = false, prevEnter = false, prevBack = false, prevEsc = false;
-    bool prevY = false;
-
     while (true) {
         int now = invoke<int>(joaat("GET_GAME_TIMER"));
 
-        bool yNow = ctrlPressed(192) || ctrlPressed(204) || ctrlPressed(23) || ctrlPressed(75);
-        if (yNow && !prevY) {
+        // Menu toggle: F5 or Controller Y
+        if (consumeKey(VK_F5) || ctrlPressed(192) || ctrlPressed(204) || ctrlPressed(23) || ctrlPressed(75)) {
             g_menuOpen = !g_menuOpen;
             if (g_menuOpen) g_menuIndex = 0;
         }
-        prevY = yNow;
 
-        if (keyEdge(VK_SPACE, prevSpace)) {
-            g_menuOpen = !g_menuOpen;
-            if (g_menuOpen) g_menuIndex = 0;
-        }
-        if (keyEdge(VK_F9, prevF9)) {
+        // Quick spawn / clear
+        if (consumeKey(VK_F9)) {
             spawnMissing(player);
             notify("Smart Bodyguard: Spawn 8 (F9)");
         }
-        if (keyEdge(VK_F10, prevF10)) {
+        if (consumeKey(VK_F10)) {
             clearAll();
             g_autoRespawn = false;
             notify("Smart Bodyguard: Cleared (F10)");
@@ -485,15 +486,19 @@ static void ThreadBodyguardMain() {
 
         if (g_menuOpen) {
             const int itemCount = 6;
-            bool up = keyEdge(VK_UP, prevUp) || ctrlPressed(188) || ctrlPressed(172);
-            bool down = keyEdge(VK_DOWN, prevDown) || ctrlPressed(187) || ctrlPressed(173);
+
+            bool up = consumeKey(VK_UP) || ctrlPressed(188) || ctrlPressed(172);
+            bool down = consumeKey(VK_DOWN) || ctrlPressed(187) || ctrlPressed(173);
             if (up) g_menuIndex = (g_menuIndex + itemCount - 1) % itemCount;
             if (down) g_menuIndex = (g_menuIndex + 1) % itemCount;
-            bool select = keyEdge(VK_RETURN, prevEnter) || ctrlPressed(176) || ctrlPressed(191) || ctrlPressed(201);
-            bool close = keyEdge(VK_BACK, prevBack) || keyEdge(VK_ESCAPE, prevEsc)
+
+            bool select = consumeKey(VK_RETURN) || ctrlPressed(176) || ctrlPressed(191) || ctrlPressed(201);
+            bool close = consumeKey(VK_BACK) || consumeKey(VK_ESCAPE)
                 || ctrlPressed(177) || ctrlPressed(194) || ctrlPressed(202);
+
             if (select) handleMenuSelect(player);
             if (close) g_menuOpen = false;
+
             invoke<void>(joaat("DISABLE_ALL_CONTROL_ACTIONS"), 0);
             drawMenu();
         }
@@ -507,22 +512,11 @@ static void ThreadBodyguardMain() {
     }
 }
 
-static void ThreadDummy() {
-    while (true) scriptWait(1000);
-}
-
-static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
-    BYTE is_extended, BYTE is_with_alt, BYTE is_with_ctrl, BYTE is_with_shift) {
-    (void)key; (void)repeats; (void)scan_code; (void)is_extended;
-    (void)is_with_alt; (void)is_with_ctrl; (void)is_with_shift;
-}
-
 BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved) {
     switch (reason) {
         case DLL_PROCESS_ATTACH:
             DisableThreadLibraryCalls(hInstance);
-            scriptRegister(hInstance, ThreadBodyguardMain);
-            scriptRegisterAdditionalThread(hInstance, ThreadDummy);
+            scriptRegister(hInstance, ScriptMain);
             keyboardHandlerRegister(OnKeyboardMessage);
             break;
         case DLL_PROCESS_DETACH:
