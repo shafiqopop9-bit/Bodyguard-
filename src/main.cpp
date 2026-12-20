@@ -1,6 +1,8 @@
 // SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MT)
-// No auto-spawn, no startup model loading, minimal natives per frame (60 FPS).
-// F5 opens/closes menu. F9 spawns 8 guards + escort car. F10 clears.
+// Only 4 proven static imports: scriptRegister, nativeInit, nativePush64, nativeCall.
+// No auto-spawn, no startup model load, 60 FPS idle.
+// F5 / F1 / F8 / Controller Y / D-Pad Right opens/closes menu.
+// F9 spawns 8 guards + escort car (non-blocking). F10 clears.
 
 #include <windows.h>
 #include <cstdint>
@@ -14,29 +16,16 @@
 
 typedef UINT64* PUINT64;
 
-typedef void (*KeyboardHandler)(DWORD key, WORD repeats, BYTE scan_code,
-    BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now);
-
 extern "C" {
     __declspec(dllimport) void scriptRegister(HMODULE module, void(*LP_SCRIPT_MAIN)());
-    __declspec(dllimport) void scriptUnregister(HMODULE module);
     __declspec(dllimport) void nativeInit(UINT64 hash);
     __declspec(dllimport) void nativePush64(UINT64 val);
     __declspec(dllimport) PUINT64 nativeCall();
-    __declspec(dllimport) void keyboardHandlerRegister(KeyboardHandler handler);
-    __declspec(dllimport) void keyboardHandlerUnregister(KeyboardHandler handler);
 }
-
-typedef int (*worldGetAllPeds_t)(int*, int);
-static worldGetAllPeds_t g_worldGetAllPeds = nullptr;
-
-static volatile bool g_keyPressed[256] = {};
 
 struct Vec3 { float x, y, z; };
 
 static void ScriptMain();
-static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
-    BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now);
 
 static uint32_t joaat(const char* s) {
     uint32_t h = 0;
@@ -95,31 +84,21 @@ static float dist3(const Vec3& a, const Vec3& b) {
     return std::sqrt(dx*dx + dy*dy + dz*dz);
 }
 
-static bool consumeKey(int vk) {
-    if (vk >= 0 && vk < 256 && g_keyPressed[vk]) {
-        g_keyPressed[vk] = false;
-        return true;
-    }
-    return false;
+// Checks both 0x8000 (currently down) and 0x0001 (pressed since last call)
+static bool keyPressed(int vk) {
+    static bool prevDown[256] = {};
+    if (vk < 0 || vk >= 256) return false;
+    SHORT s = GetAsyncKeyState(vk);
+    bool down = (s & 0x8000) != 0;
+    bool pressedFlag = (s & 0x0001) != 0;
+    bool edge = (down && !prevDown[vk]) || pressedFlag;
+    prevDown[vk] = down;
+    return edge;
 }
 
-static bool keyEdge(int vk) {
-    bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-    static bool prev[256] = {};
-    bool pressed = down && !prev[vk & 255];
-    prev[vk & 255] = down;
-    return pressed || consumeKey(vk);
-}
-
-static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
-    BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now) {
-    (void)repeats; (void)is_extended; (void)is_with_alt;
-    if (key < 256 && !is_up_now) {
-        g_keyPressed[key] = true;
-    }
-    if (scan_code == 0x3F && !is_up_now) { // F5 scan code safety
-        g_keyPressed[VK_F5] = true;
-    }
+static bool ctrlPressed(int ctrl) {
+    return invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, ctrl)
+        || invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 2, ctrl);
 }
 
 static const int MAX_GUARDS = 8;
@@ -134,12 +113,11 @@ static bool g_invincible = true;
 static bool g_intelligentKill = true;
 static bool g_menuOpen = false;
 static int g_menuIndex = 0;
+static int g_aliveCount = 0;
 
 static bool g_pendingSpawn = false;
-static bool g_pendingEscort = false;
 static int g_modelAttempt = 0;
 static DWORD g_modelRequestTime = 0;
-static int g_aliveCount = 0;
 
 static bool isGuard(int ped) {
     for (int i = 0; i < MAX_GUARDS; ++i)
@@ -168,8 +146,7 @@ static const char* GUARD_MODELS[] = {
 static const char* ESCORT_MODELS[] = {
     "granger",
     "baller2",
-    "patriot",
-    "buffalo3"
+    "patriot"
 };
 
 static int findFreePassengerSeat(int veh) {
@@ -306,6 +283,22 @@ static void drawText(const char* text, float x, float y, float scale,
     invoke<void>(joaat("END_TEXT_COMMAND_DISPLAY_TEXT"), x, y, 0);
 }
 
+static const char* MENU_NAMES[7] = {
+    "Spawn 8 Bodyguards + Escort",
+    "Clear Bodyguards",
+    "Auto-Respawn",
+    "Escort Car",
+    "Invincible",
+    "Intelligent Kill",
+    "Close Menu"
+};
+
+static void notifyMenuState() {
+    char msg[128];
+    std::snprintf(msg, sizeof msg, "MENU %d/7: %s", g_menuIndex + 1, MENU_NAMES[g_menuIndex]);
+    notify(msg);
+}
+
 static void drawMenu() {
     const float x = 0.25f, w = 0.44f, top = 0.10f, rowH = 0.042f;
     const int itemCount = 7;
@@ -317,8 +310,8 @@ static void drawMenu() {
 
     char b2[64], b3[64], b4[64], b5[64];
     const char* labels[7];
-    labels[0] = "Spawn 8 Bodyguards + Escort";
-    labels[1] = "Clear Bodyguards";
+    labels[0] = MENU_NAMES[0];
+    labels[1] = MENU_NAMES[1];
     std::snprintf(b2, sizeof b2, "Auto-Respawn: %s", g_autoRespawn ? "ON" : "OFF");
     labels[2] = b2;
     std::snprintf(b3, sizeof b3, "Escort Car: %s", g_escortEnabled ? "ON" : "OFF");
@@ -327,7 +320,7 @@ static void drawMenu() {
     labels[4] = b4;
     std::snprintf(b5, sizeof b5, "Intelligent Kill: %s", g_intelligentKill ? "ON" : "OFF");
     labels[5] = b5;
-    labels[6] = "Close Menu";
+    labels[6] = MENU_NAMES[6];
 
     for (int i = 0; i < itemCount; ++i) {
         float iy = top + 0.075f + i * rowH;
@@ -340,23 +333,8 @@ static void drawMenu() {
         }
     }
 
-    drawText("F5: Menu | Num8/2: Move | Num5: Select | Num0: Close | F9: Spawn | F10: Clear",
-             x, top + 0.10f + itemCount * rowH, 0.17f, 215, 215, 215, 255, true);
-}
-
-static void notifyMenuState() {
-    const char* names[7] = {
-        "Spawn 8 Bodyguards + Escort",
-        "Clear Bodyguards",
-        "Auto-Respawn",
-        "Escort Car",
-        "Invincible",
-        "Intelligent Kill",
-        "Close Menu"
-    };
-    char msg[128];
-    std::snprintf(msg, sizeof msg, "MENU %d/7: %s", g_menuIndex + 1, names[g_menuIndex]);
-    notify(msg);
+    drawText("F5: Menu | Num8/Num2: Move | Num5: Select | Num0: Close",
+             x, top + 0.10f + itemCount * rowH, 0.18f, 215, 215, 215, 255, true);
 }
 
 static void handleMenuSelect(int player) {
@@ -407,73 +385,48 @@ static void handleMenuSelect(int player) {
 }
 
 static void processPendingSpawn(int player, DWORD now) {
-    if (!g_pendingSpawn && !g_pendingEscort) return;
+    if (!g_pendingSpawn) return;
 
-    if (g_pendingSpawn) {
-        if (g_modelHash == 0) {
-            if (g_modelAttempt >= 5) {
-                g_pendingSpawn = false;
-                notify("Smart Bodyguard: Model load failed");
-                return;
-            }
-            g_modelHash = joaat(GUARD_MODELS[g_modelAttempt]);
+    if (g_modelHash == 0) {
+        if (g_modelAttempt >= 5) {
+            g_pendingSpawn = false;
+            notify("Smart Bodyguard: Model load failed");
+            return;
+        }
+        g_modelHash = joaat(GUARD_MODELS[g_modelAttempt]);
+        invoke<void>(joaat("REQUEST_MODEL"), g_modelHash);
+        g_modelRequestTime = now;
+        g_modelAttempt++;
+        return;
+    }
+
+    if (!invoke<bool>(joaat("HAS_MODEL_LOADED"), g_modelHash)) {
+        if (now - g_modelRequestTime > 2000) {
+            g_modelHash = 0;
+        } else {
             invoke<void>(joaat("REQUEST_MODEL"), g_modelHash);
-            g_modelRequestTime = now;
-            g_modelAttempt++;
-            return;
         }
-
-        bool loaded = invoke<bool>(joaat("HAS_MODEL_LOADED"), g_modelHash);
-        if (!loaded) {
-            if (now - g_modelRequestTime > 2000) {
-                g_modelHash = 0; // try next fallback model
-            } else {
-                invoke<void>(joaat("REQUEST_MODEL"), g_modelHash);
-            }
-            return;
-        }
-
-        int n = spawnMissing(player);
-        g_aliveCount = n;
-        g_pendingSpawn = false;
-        g_modelAttempt = 0;
-
-        if (g_escortEnabled && g_escortVeh == 0) {
-            g_pendingEscort = true;
-        }
-        if (n > 0) notify("Smart Bodyguard: 8 Guards Spawned");
+        return;
     }
 
-    if (g_pendingEscort && g_escortEnabled) {
-        if (g_escortModelHash == 0) {
-            if (g_modelAttempt >= 4) {
-                g_pendingEscort = false;
-                return;
-            }
-            g_escortModelHash = joaat(ESCORT_MODELS[g_modelAttempt]);
-            invoke<void>(joaat("REQUEST_MODEL"), g_escortModelHash);
-            g_modelRequestTime = now;
-            g_modelAttempt++;
-            return;
-        }
-        if (!invoke<bool>(joaat("HAS_MODEL_LOADED"), g_escortModelHash)) {
-            if (now - g_modelRequestTime > 2000) {
-                g_escortModelHash = 0;
-            } else {
-                invoke<void>(joaat("REQUEST_MODEL"), g_escortModelHash);
-            }
-            return;
-        }
+    int n = spawnMissing(player);
+    g_aliveCount = n;
+    g_pendingSpawn = false;
+    g_modelAttempt = 0;
+
+    if (g_escortEnabled && g_escortVeh == 0) {
+        g_escortModelHash = joaat(ESCORT_MODELS[0]);
+        invoke<void>(joaat("REQUEST_MODEL"), g_escortModelHash);
         spawnEscort(0, player);
-        g_pendingEscort = false;
-        g_modelAttempt = 0;
     }
+
+    if (n > 0) notify("Smart Bodyguard: 8 Guards Spawned");
 }
 
 static void slowTick(int player, DWORD now) {
     processPendingSpawn(player, now);
 
-    if (g_aliveCount == 0) return; // zero natives when no guards alive
+    if (g_aliveCount == 0) return;
 
     Vec3 pPos = invoke<Vec3>(joaat("GET_ENTITY_COORDS"), player, true);
     bool pInVeh = invoke<bool>(joaat("IS_PED_IN_ANY_VEHICLE"), player, false);
@@ -486,7 +439,7 @@ static void slowTick(int player, DWORD now) {
         bool alive = bg != 0 && invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg)
             && !invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), bg, true);
         if (!alive) {
-            if (g_autoRespawn && g_modelHash && invoke<bool>(joaat("HAS_MODEL_LOADED"), g_modelHash))
+            if (g_autoRespawn && g_modelHash)
                 spawnOne(player, i);
             continue;
         }
@@ -541,69 +494,10 @@ static void slowTick(int player, DWORD now) {
             }
         }
     }
-
-    if (g_intelligentKill && g_worldGetAllPeds && aliveNow > 0) {
-        int peds[128];
-        int count = g_worldGetAllPeds(peds, 128);
-        if (count > 128) count = 128;
-        for (int k = 0; k < count; ++k) {
-            int p = peds[k];
-            if (p == 0 || p == player || isGuard(p)) continue;
-            if (invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), p, true)) continue;
-
-            Vec3 ePos = invoke<Vec3>(joaat("GET_ENTITY_COORDS"), p, true);
-            float de = dist3(ePos, pPos);
-            if (de > 80.0f) continue;
-
-            int rel = invoke<int>(joaat("GET_RELATIONSHIP_BETWEEN_PEDS"), p, player);
-            bool hostile = rel >= 4
-                || invoke<bool>(joaat("IS_PED_IN_COMBAT"), p, player)
-                || (invoke<bool>(joaat("IS_PED_SHOOTING"), p) && de < 50.0f)
-                || invoke<bool>(joaat("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY"), player, p, true)
-                || invoke<bool>(joaat("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY"), p, player, true);
-            if (!hostile) continue;
-
-            for (int i = 0; i < MAX_GUARDS; ++i) {
-                int bg = g_guards[i];
-                if (!bg || !invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg)) continue;
-                if (invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), bg, true)) continue;
-                if (invoke<bool>(joaat("IS_PED_IN_COMBAT"), bg, p)) continue;
-                invoke<void>(joaat("TASK_COMBAT_PED"), bg, p, 0, 16);
-            }
-        }
-    }
-}
-
-typedef BOOL (WINAPI *K32EnumProcessModules_t)(HANDLE, HMODULE*, DWORD, LPDWORD);
-
-static void ResolveWorldGetAllPeds() {
-    if (g_worldGetAllPeds) return;
-    HMODULE shv = GetModuleHandleA("ScriptHookV.dll");
-    if (shv) g_worldGetAllPeds = (worldGetAllPeds_t)GetProcAddress(shv, "worldGetAllPeds");
-    if (g_worldGetAllPeds) return;
-
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    if (!k32) return;
-    auto enumMods = (K32EnumProcessModules_t)GetProcAddress(k32, "K32EnumProcessModules");
-    if (!enumMods) return;
-
-    HMODULE mods[1024];
-    DWORD needed = 0;
-    if (enumMods(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
-        DWORD count = needed / sizeof(HMODULE);
-        if (count > 1024) count = 1024;
-        for (DWORD i = 0; i < count; ++i) {
-            if (mods[i]) {
-                g_worldGetAllPeds = (worldGetAllPeds_t)GetProcAddress(mods[i], "worldGetAllPeds");
-                if (g_worldGetAllPeds) return;
-            }
-        }
-    }
 }
 
 static void ScriptMain() {
     initOffsets();
-    ResolveWorldGetAllPeds();
 
     int player = 0;
     while (true) {
@@ -619,25 +513,36 @@ static void ScriptMain() {
     DWORD lastSlow = GetTickCount();
 
     while (true) {
-        // Menu toggle: F5 (also F1/F8/Num5/Num0)
-        if (keyEdge(VK_F5) || keyEdge(VK_F1) || keyEdge(VK_F8)
-            || keyEdge(VK_NUMPAD5) || keyEdge(VK_NUMPAD0)) {
+        // Read all keys without short-circuit so 0x0001 flags clear
+        bool kF5 = keyPressed(VK_F5);
+        bool kF1 = keyPressed(VK_F1);
+        bool kF8 = keyPressed(VK_F8);
+        bool kF9 = keyPressed(VK_F9);
+        bool kF10 = keyPressed(VK_F10);
+        bool kUp = keyPressed(VK_UP) || keyPressed(VK_NUMPAD8);
+        bool kDown = keyPressed(VK_DOWN) || keyPressed(VK_NUMPAD2);
+        bool kSelect = keyPressed(VK_RETURN) || keyPressed(VK_NUMPAD5);
+        bool kClose = keyPressed(VK_BACK) || keyPressed(VK_ESCAPE) || keyPressed(VK_NUMPAD0);
+
+        bool ctrlToggle = ctrlPressed(192) || ctrlPressed(204) || ctrlPressed(23) || ctrlPressed(75) || ctrlPressed(175);
+
+        if (kF5 || kF1 || kF8 || ctrlToggle) {
             g_menuOpen = !g_menuOpen;
             if (g_menuOpen) {
                 g_menuIndex = 0;
-                notify("Smart Bodyguard MENU OPEN (Num8/2 Move, Num5 Select, Num0 Close)");
+                notify("Smart Bodyguard MENU OPEN");
                 notifyMenuState();
             } else {
                 notify("Smart Bodyguard MENU CLOSED");
             }
         }
 
-        if (keyEdge(VK_F9)) {
+        if (kF9) {
             g_pendingSpawn = true;
             g_autoRespawn = true;
-            notify("Smart Bodyguard: Spawning 8...");
+            notify("Smart Bodyguard: Spawning 8 (F9)...");
         }
-        if (keyEdge(VK_F10)) {
+        if (kF10) {
             clearAll();
             g_pendingSpawn = false;
             g_autoRespawn = false;
@@ -646,18 +551,18 @@ static void ScriptMain() {
 
         if (g_menuOpen) {
             const int itemCount = 7;
-            if (keyEdge(VK_UP) || keyEdge(VK_NUMPAD8)) {
+            if (kUp) {
                 g_menuIndex = (g_menuIndex + itemCount - 1) % itemCount;
                 notifyMenuState();
             }
-            if (keyEdge(VK_DOWN) || keyEdge(VK_NUMPAD2)) {
+            if (kDown) {
                 g_menuIndex = (g_menuIndex + 1) % itemCount;
                 notifyMenuState();
             }
-            if (keyEdge(VK_RETURN) || keyEdge(VK_NUMPAD5)) {
+            if (kSelect) {
                 handleMenuSelect(player);
             }
-            if (keyEdge(VK_BACK) || keyEdge(VK_ESCAPE) || keyEdge(VK_NUMPAD0)) {
+            if (kClose) {
                 g_menuOpen = false;
                 notify("Smart Bodyguard MENU CLOSED");
             }
@@ -676,16 +581,9 @@ static void ScriptMain() {
 }
 
 BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved) {
-    switch (reason) {
-        case DLL_PROCESS_ATTACH:
-            DisableThreadLibraryCalls(hInstance);
-            scriptRegister(hInstance, ScriptMain);
-            keyboardHandlerRegister(OnKeyboardMessage);
-            break;
-        case DLL_PROCESS_DETACH:
-            keyboardHandlerUnregister(OnKeyboardMessage);
-            scriptUnregister(hInstance);
-            break;
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hInstance);
+        scriptRegister(hInstance, ScriptMain);
     }
     return TRUE;
 }
