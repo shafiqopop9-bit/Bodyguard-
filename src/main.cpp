@@ -1,6 +1,8 @@
 // SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MT)
-// No auto-spawn. F5 / F1 / F8 / Num5 / Num0 / Controller Y = menu toggle.
-// Logs every step to SmartBodyguard_log.txt next to the .asi.
+// Uses standard ScriptHookV SDK extern "C" ABI:
+//   scriptRegister, nativeInit, nativePush64, nativeCall
+// Wait uses native WAIT (0x4EDE34FBADD967A6), NOT scriptWait.
+// No auto-spawn. F5 opens/closes Smart Bodyguard Menu.
 
 #include <windows.h>
 #include <cstdint>
@@ -13,56 +15,30 @@
 #pragma comment(lib, "user32.lib")
 
 typedef UINT64* PUINT64;
+
+// Standard ScriptHookV SDK declarations (unmangled C ABI)
+extern "C" {
+    __declspec(dllimport) void scriptRegister(HMODULE module, void(*LP_SCRIPT_MAIN)());
+    __declspec(dllimport) void nativeInit(UINT64 hash);
+    __declspec(dllimport) void nativePush64(UINT64 val);
+    __declspec(dllimport) PUINT64 nativeCall();
+}
+
 typedef void (*KeyboardHandler)(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now);
+typedef void (*keyboardReg_t)(KeyboardHandler);
 
-typedef void (*scriptRegister_t)(HMODULE, void(*)());
-typedef void (*scriptWait_t)(DWORD);
-typedef void (*nativeInit_t)(UINT64);
-typedef void (*nativePush64_t)(UINT64);
-typedef PUINT64 (*nativeCall_t)();
 typedef int (*worldGetAllPeds_t)(int*, int);
-typedef void (*keyboardHandlerRegister_t)(KeyboardHandler);
-
-static HMODULE g_hinst = nullptr;
-static scriptRegister_t          g_scriptRegister = nullptr;
-static scriptWait_t              g_scriptWait = nullptr;
-static nativeInit_t              g_nativeInit = nullptr;
-static nativePush64_t            g_nativePush64 = nullptr;
-static nativeCall_t              g_nativeCall = nullptr;
-static worldGetAllPeds_t         g_worldGetAllPeds = nullptr;
-static keyboardHandlerRegister_t g_kbRegister = nullptr;
+static worldGetAllPeds_t g_worldGetAllPeds = nullptr;
+static keyboardReg_t g_kbRegister = nullptr;
 
 static volatile bool g_keyPressed[256] = {};
 
 struct Vec3 { float x, y, z; };
 
-static void ScriptLoop();
+static void ScriptMain();
 static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now);
-
-static void logLine(const char* line) {
-    char path[MAX_PATH] = {0};
-    if (g_hinst) {
-        GetModuleFileNameA(g_hinst, path, MAX_PATH);
-        char* slash = path;
-        for (char* p = path; *p; ++p)
-            if (*p == '\\' || *p == '/') slash = p + 1;
-        lstrcpyA(slash, "SmartBodyguard_log.txt");
-    } else {
-        lstrcpyA(path, "SmartBodyguard_log.txt");
-    }
-
-    HANDLE h = CreateFileA(path, FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    SetFilePointer(h, 0, nullptr, FILE_END);
-    WriteFile(h, line, (DWORD)lstrlenA(line), &w, nullptr);
-    WriteFile(h, "\r\n", 2, &w, nullptr);
-    CloseHandle(h);
-}
 
 static uint32_t joaat(const char* s) {
     uint32_t h = 0;
@@ -74,7 +50,7 @@ static uint32_t joaat(const char* s) {
     return h;
 }
 
-static inline void pushArg(UINT64 v) { g_nativePush64(v); }
+static inline void pushArg(UINT64 v) { nativePush64(v); }
 static inline void pushArg(int32_t v)  { pushArg((UINT64)(uint32_t)v); }
 static inline void pushArg(uint32_t v) { pushArg((UINT64)v); }
 static inline void pushArg(bool v)     { pushArg((UINT64)(v ? 1 : 0)); }
@@ -88,9 +64,9 @@ static inline void pushArg(int* v)        { pushArg((UINT64)(uintptr_t)v); }
 
 template <typename R, typename... Args>
 static R invoke(uint32_t hash, Args... args) {
-    g_nativeInit(hash);
+    nativeInit(hash);
     (pushArg(args), ...);
-    PUINT64 res = g_nativeCall();
+    PUINT64 res = nativeCall();
     if (!res) return R{};
     if constexpr (std::is_same_v<R, void>) {
         return;
@@ -104,6 +80,11 @@ static R invoke(uint32_t hash, Args... args) {
     } else {
         return (R)res[0];
     }
+}
+
+// Native WAIT (ScriptHookV standard wait)
+static void waitMs(DWORD ms) {
+    invoke<void>(0x4EDE34FBADD967A6ULL, (int)ms);
 }
 
 static void notify(const char* msg) {
@@ -143,9 +124,6 @@ static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
     (void)repeats; (void)scan_code; (void)is_extended; (void)is_with_alt;
     if (key < 256 && !was_down_before && !is_up_now) {
         g_keyPressed[key] = true;
-        char buf[64];
-        std::snprintf(buf, sizeof buf, "KeyboardHandler key=%lu", (unsigned long)key);
-        logLine(buf);
     }
 }
 
@@ -184,7 +162,7 @@ static uint32_t loadModel(const char* name) {
     uint32_t h = joaat(name);
     invoke<void>(joaat("REQUEST_MODEL"), h);
     for (int i = 0; i < 200 && !invoke<bool>(joaat("HAS_MODEL_LOADED"), h); ++i)
-        g_scriptWait(10);
+        waitMs(10);
     return invoke<bool>(joaat("HAS_MODEL_LOADED"), h) ? h : 0;
 }
 
@@ -325,11 +303,11 @@ static void drawText(const char* text, float x, float y, float scale,
 static void drawMenu() {
     static int lastNotify = 0;
     int now = invoke<int>(joaat("GET_GAME_TIMER"));
-    if (now - lastNotify > 300) {
+    if (now - lastNotify > 1000) {
         lastNotify = now;
         char msg[160];
         std::snprintf(msg, sizeof msg,
-            "MENU %d/7: Spawn|Clear|Respawn|Escort|Invinc|Kill|Close  [F9 SPAWN, F10 CLEAR]",
+            "MENU %d/7: Spawn|Clear|Respawn|Escort|Invinc|Kill|Close [F9 Spawn, F10 Clear]",
             g_menuIndex + 1);
         notify(msg);
     }
@@ -339,7 +317,6 @@ static void drawMenu() {
 
     invoke<void>(joaat("DRAW_RECT"), x, top + 0.02f, w, 0.055f, 20, 80, 160, 245, false);
     drawText("SMART BODYGUARD MENU", x, top, 0.46f, 255, 255, 255, 255, true);
-
     invoke<void>(joaat("DRAW_RECT"), x, top + 0.05f + (itemCount * rowH) / 2.0f,
                  w, itemCount * rowH + 0.06f, 0, 0, 0, 210, false);
 
@@ -376,6 +353,8 @@ static void handleMenuSelect(int player) {
     switch (g_menuIndex) {
         case 0:
             spawnMissing(player);
+            if (g_escortEnabled && g_escortModelHash && g_escortVeh == 0)
+                spawnEscort(0, player);
             notify("Smart Bodyguard: Spawn 8 + Escort");
             break;
         case 1:
@@ -533,19 +512,17 @@ static void slowTick(int player, int now) {
     }
 }
 
-static void ScriptLoop() {
-    logLine("ScriptLoop started");
+static void ScriptMain() {
     initOffsets();
 
     int player = 0;
     while (true) {
         player = invoke<int>(joaat("PLAYER_PED_ID"));
         if (player != 0 && invoke<bool>(joaat("DOES_ENTITY_EXIST"), player)) break;
-        g_scriptWait(100);
+        waitMs(100);
     }
 
     notify("Smart Bodyguard: Loaded (F5 = Menu)");
-    logLine("Notify shown; waiting for F5");
 
     const char* models[] = {
         "s_m_y_blackops_01",
@@ -570,12 +547,12 @@ static void ScriptLoop() {
     while (true) {
         int now = invoke<int>(joaat("GET_GAME_TIMER"));
 
-        // F5 / F1 / F8 / Num5 / Num0 = menu toggle
+        // F5 = Menu toggle (also F1 / F8 / Num5 / Num0 / Controller Y)
         bool toggle = keyEdge(VK_F5) || keyEdge(VK_F1) || keyEdge(VK_F8)
             || keyEdge(VK_NUMPAD5) || keyEdge(VK_NUMPAD0);
 
-        bool yNow = ctrlPressed(192) || ctrlPressed(204);
         static bool yPrev = false;
+        bool yNow = ctrlPressed(192) || ctrlPressed(204);
         if (yNow && !yPrev) toggle = true;
         yPrev = yNow;
 
@@ -584,35 +561,33 @@ static void ScriptLoop() {
             if (g_menuOpen) {
                 g_menuIndex = 0;
                 notify("Smart Bodyguard MENU OPEN - Up/Down = move, Enter = select, Backspace/Esc = close");
-                logLine("MENU OPENED");
             } else {
                 notify("Smart Bodyguard MENU CLOSED");
-                logLine("MENU CLOSED");
             }
         }
 
         if (keyEdge(VK_F9)) {
             spawnMissing(player);
+            if (g_escortEnabled && g_escortModelHash && g_escortVeh == 0)
+                spawnEscort(0, player);
             notify("Smart Bodyguard: Spawn 8 (F9)");
-            logLine("F9 spawn");
         }
         if (keyEdge(VK_F10)) {
             clearAll();
             g_autoRespawn = false;
             notify("Smart Bodyguard: Cleared (F10)");
-            logLine("F10 clear");
         }
 
         if (g_menuOpen) {
             const int itemCount = 7;
-            if (keyEdge(VK_UP) || keyEdge(VK_NUMPAD8))
+            if (keyEdge(VK_UP) || keyEdge(VK_NUMPAD8) || ctrlPressed(172) || ctrlPressed(188))
                 g_menuIndex = (g_menuIndex + itemCount - 1) % itemCount;
-            if (keyEdge(VK_DOWN) || keyEdge(VK_NUMPAD2))
+            if (keyEdge(VK_DOWN) || keyEdge(VK_NUMPAD2) || ctrlPressed(173) || ctrlPressed(187))
                 g_menuIndex = (g_menuIndex + 1) % itemCount;
 
-            if (keyEdge(VK_RETURN) || keyEdge(VK_NUMPAD5))
+            if (keyEdge(VK_RETURN) || keyEdge(VK_NUMPAD5) || ctrlPressed(176) || ctrlPressed(191) || ctrlPressed(201))
                 handleMenuSelect(player);
-            if (keyEdge(VK_BACK) || keyEdge(VK_ESCAPE) || keyEdge(VK_NUMPAD0))
+            if (keyEdge(VK_BACK) || keyEdge(VK_ESCAPE) || keyEdge(VK_NUMPAD0) || ctrlPressed(177) || ctrlPressed(194) || ctrlPressed(202))
                 g_menuOpen = false;
 
             drawMenu();
@@ -623,46 +598,22 @@ static void ScriptLoop() {
             slowTick(player, now);
         }
 
-        g_scriptWait(0);
+        waitMs(0);
     }
-}
-
-static void ResolveScriptHookV() {
-    HMODULE shv = GetModuleHandleA("ScriptHookV.dll");
-    if (!shv) shv = GetModuleHandleA("ScriptHookV");
-    if (!shv) { logLine("ERROR: ScriptHookV.dll not loaded"); return; }
-
-    g_scriptRegister = (scriptRegister_t)GetProcAddress(shv, "?scriptRegister@@YAXPEAUHINSTANCE__@@P6AXXZ@Z");
-    g_scriptWait     = (scriptWait_t)GetProcAddress(shv, "?scriptWait@@YAXK@Z");
-    g_nativeInit     = (nativeInit_t)GetProcAddress(shv, "?nativeInit@@YAX_K@Z");
-    g_nativePush64   = (nativePush64_t)GetProcAddress(shv, "?nativePush64@@YAX_K@Z");
-    g_nativeCall     = (nativeCall_t)GetProcAddress(shv, "?nativeCall@@YAPEA_KXZ");
-    g_worldGetAllPeds = (worldGetAllPeds_t)GetProcAddress(shv, "?worldGetAllPeds@@YAHPEAHH@Z");
-    g_kbRegister     = (keyboardHandlerRegister_t)GetProcAddress(shv, "?keyboardHandlerRegister@@YAXP6AXKGEHHHH@Z@Z");
 }
 
 BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hInstance);
-        g_hinst = hInstance;
 
-        logLine("DllMain attach");
-        ResolveScriptHookV();
-
-        if (!g_scriptRegister || !g_nativeCall) {
-            logLine("ERROR: required ScriptHookV exports not found");
-            return TRUE;
+        HMODULE shv = GetModuleHandleA("ScriptHookV.dll");
+        if (shv) {
+            g_worldGetAllPeds = (worldGetAllPeds_t)GetProcAddress(shv, "worldGetAllPeds");
+            g_kbRegister = (keyboardReg_t)GetProcAddress(shv, "keyboardHandlerRegister");
         }
 
-        logLine("ScriptHookV resolved; registering script");
-        g_scriptRegister(hInstance, ScriptLoop);
-        if (g_kbRegister) {
-            g_kbRegister(OnKeyboardMessage);
-            logLine("Keyboard handler registered");
-        } else {
-            logLine("WARN: keyboardHandlerRegister not found");
-        }
-        logLine("scriptRegister called");
+        scriptRegister(hInstance, ScriptMain);
+        if (g_kbRegister) g_kbRegister(OnKeyboardMessage);
     }
     return TRUE;
 }
