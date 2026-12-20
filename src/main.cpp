@@ -1,8 +1,7 @@
 
-// SmartBodyguard.asi — 5★ Port / GTA V iOS (x64, MSVC)
-// No static ScriptHookV.dll import: resolves scriptRegister / nativeInit /
-// nativePush64 / nativeCall / scriptWait dynamically (plain + MSVC mangled names).
-// Auto-spawns 8 bodyguards + escort Granger on game load and auto-opens menu.
+// SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MD, ScriptHookV direct import)
+// Same registration pattern as MenyooSP:
+// DllMain -> scriptRegister + scriptRegisterAdditionalThread + keyboardHandlerRegister.
 
 #include <windows.h>
 #include <cstdint>
@@ -13,27 +12,31 @@
 #include <type_traits>
 
 #pragma comment(lib, "user32.lib")
-#pragma comment(lib, "kernel32.lib")
+
+typedef UINT64* PUINT64;
+
+typedef void (*KeyboardHandler)(DWORD key, WORD repeats, BYTE scan_code,
+    BYTE is_extended, BYTE is_with_alt, BYTE is_with_ctrl, BYTE is_with_shift);
+
+extern "C" {
+    __declspec(dllimport) void scriptRegister(HMODULE module, void(*LP_SCRIPT_MAIN)());
+    __declspec(dllimport) void scriptRegisterAdditionalThread(HMODULE module, void(*LP_SCRIPT_MAIN)());
+    __declspec(dllimport) void scriptUnregister(HMODULE module);
+    __declspec(dllimport) void scriptWait(DWORD time);
+    __declspec(dllimport) void nativeInit(UINT64 hash);
+    __declspec(dllimport) void nativePush64(UINT64 val);
+    __declspec(dllimport) PUINT64 nativeCall();
+    __declspec(dllimport) int worldGetAllPeds(int* arr, int arrSize);
+    __declspec(dllimport) void keyboardHandlerRegister(KeyboardHandler handler);
+    __declspec(dllimport) void keyboardHandlerUnregister(KeyboardHandler handler);
+}
 
 struct Vec3 { float x, y, z; };
 
-typedef void (*scriptRegister_t)(HMODULE, void(*)());
-typedef void (*scriptUnregister_t)(HMODULE);
-typedef void (*scriptWait_t)(DWORD);
-typedef void (*nativeInit_t)(uint64_t);
-typedef void (*nativePush64_t)(uint64_t);
-typedef uint64_t* (*nativeCall_t)();
-typedef int (*worldGetAllPeds_t)(int*, int);
-
-static HMODULE            g_self             = nullptr;
-static volatile bool      g_registered       = false;
-static scriptRegister_t   g_scriptRegister   = nullptr;
-static scriptUnregister_t g_scriptUnregister = nullptr;
-static scriptWait_t       g_scriptWait       = nullptr;
-static nativeInit_t       g_nativeInit       = nullptr;
-static nativePush64_t     g_nativePush64     = nullptr;
-static nativeCall_t       g_nativeCall       = nullptr;
-static worldGetAllPeds_t  g_worldGetAllPeds  = nullptr;
+static void ThreadBodyguardMain();
+static void ThreadDummy();
+static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
+    BYTE is_extended, BYTE is_with_alt, BYTE is_with_ctrl, BYTE is_with_shift);
 
 static uint64_t joaat(const char* s) {
     uint32_t h = 0;
@@ -45,7 +48,7 @@ static uint64_t joaat(const char* s) {
     return h;
 }
 
-static inline void pushArg(uint64_t v) { g_nativePush64(v); }
+static inline void pushArg(uint64_t v) { nativePush64(v); }
 static inline void pushArg(int32_t v)  { pushArg((uint64_t)(uint32_t)v); }
 static inline void pushArg(uint32_t v) { pushArg((uint64_t)v); }
 static inline void pushArg(bool v)     { pushArg((uint64_t)(v ? 1 : 0)); }
@@ -57,9 +60,9 @@ static inline void pushArg(int* v)        { pushArg((uint64_t)(uintptr_t)v); }
 
 template <typename R, typename... Args>
 static R invoke(uint64_t hash, Args... args) {
-    g_nativeInit(hash);
+    nativeInit(hash);
     (pushArg(args), ...);
-    uint64_t* res = g_nativeCall();
+    uint64_t* res = nativeCall();
     if (!res) return R{};
     if constexpr (std::is_same_v<R, void>) return;
     else if constexpr (std::is_same_v<R, bool>) return (*(uint32_t*)&res[0]) != 0;
@@ -87,75 +90,6 @@ static bool keyEdge(int vk, bool& prev) {
 static bool ctrlPressed(int ctrl) {
     return invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, ctrl)
         || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 0, ctrl);
-}
-
-static void* resolveFn(HMODULE mod, const char* plain, const char* mangled) {
-    if (!mod) return nullptr;
-    void* p = (void*)GetProcAddress(mod, plain);
-    if (!p && mangled) p = (void*)GetProcAddress(mod, mangled);
-    return p;
-}
-
-static bool loadFromModule(HMODULE mod) {
-    if (!mod) return false;
-
-    auto sr = (scriptRegister_t)resolveFn(mod, "scriptRegister",
-        "?scriptRegister@@YAXPEAUHINSTANCE__@@P6AXXZ@Z");
-    auto su = (scriptUnregister_t)resolveFn(mod, "scriptUnregister",
-        "?scriptUnregister@@YAXPEAUHINSTANCE__@@@Z");
-    auto sw = (scriptWait_t)resolveFn(mod, "scriptWait",
-        "?scriptWait@@YAXK@Z");
-    auto ni = (nativeInit_t)resolveFn(mod, "nativeInit",
-        "?nativeInit@@YAX_K@Z");
-    auto np = (nativePush64_t)resolveFn(mod, "nativePush64",
-        "?nativePush64@@YAX_K@Z");
-    auto nc = (nativeCall_t)resolveFn(mod, "nativeCall",
-        "?nativeCall@@YAPEA_KXZ");
-    auto wp = (worldGetAllPeds_t)resolveFn(mod, "worldGetAllPeds",
-        "?worldGetAllPeds@@YAHPEAHH@Z");
-
-    if (!sr || !sw || !ni || !np || !nc) return false;
-
-    g_scriptRegister = sr;
-    g_scriptUnregister = su;
-    g_scriptWait = sw;
-    g_nativeInit = ni;
-    g_nativePush64 = np;
-    g_nativeCall = nc;
-    if (wp) g_worldGetAllPeds = wp;
-    return true;
-}
-
-typedef BOOL (WINAPI *K32EnumProcessModules_t)(HANDLE, HMODULE*, DWORD, LPDWORD);
-
-static bool initHook() {
-    if (g_scriptRegister && g_nativeCall) return true;
-
-    const char* dlls[] = {"ScriptHookV.dll", "scripthookv.dll", "ScriptHookV.asi"};
-    for (const char* d : dlls) {
-        HMODULE m = GetModuleHandleA(d);
-        if (!m) m = LoadLibraryA(d);
-        if (loadFromModule(m)) return true;
-    }
-
-    if (loadFromModule(GetModuleHandleA(nullptr))) return true;
-
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    if (k32) {
-        auto enumMods = (K32EnumProcessModules_t)GetProcAddress(k32, "K32EnumProcessModules");
-        if (enumMods) {
-            HMODULE mods[1024];
-            DWORD needed = 0;
-            if (enumMods(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
-                DWORD count = needed / sizeof(HMODULE);
-                if (count > 1024) count = 1024;
-                for (DWORD i = 0; i < count; ++i) {
-                    if (mods[i] && loadFromModule(mods[i])) return true;
-                }
-            }
-        }
-    }
-    return false;
 }
 
 static const int MAX_GUARDS = 8;
@@ -315,13 +249,10 @@ static void drawText(const char* text, float x, float y, float scale,
 static void drawMenu() {
     const float x = 0.45f, w = 0.50f, top = 0.14f, rowH = 0.045f;
     const int itemCount = 6;
-
     invoke<void>(joaat("DRAW_RECT"), x, top + 0.02f, w, 0.055f, 20, 80, 160, 245, false);
     drawText("SMART BODYGUARD MENU", x, top, 0.46f, 255, 255, 255, 255, true);
-
     invoke<void>(joaat("DRAW_RECT"), x, top + 0.05f + (itemCount * rowH) / 2.0f,
                  w, itemCount * rowH + 0.06f, 0, 0, 0, 210, false);
-
     char b2[64], b3[64], b4[64];
     const char* labels[6];
     labels[0] = "Spawn 8 Bodyguards";
@@ -333,7 +264,6 @@ static void drawMenu() {
     std::snprintf(b4, sizeof b4, "Invincible: %s", g_invincible ? "ON" : "OFF");
     labels[4] = b4;
     labels[5] = "Close Menu";
-
     for (int i = 0; i < itemCount; ++i) {
         float iy = top + 0.085f + i * rowH;
         if (i == g_menuIndex) {
@@ -344,7 +274,6 @@ static void drawMenu() {
             drawText(labels[i], x, iy, 0.34f, 255, 255, 255, 255, true);
         }
     }
-
     drawText("Space/Y: Menu | Up/Down: Move | Enter/A: Select | Backspace/Esc/B: Close | F9: Spawn | F10: Clear",
              x, top + 0.11f + itemCount * rowH, 0.20f, 215, 215, 215, 255, true);
 }
@@ -352,9 +281,7 @@ static void drawMenu() {
 static void handleMenuSelect(int player) {
     switch (g_menuIndex) {
         case 0: spawnMissing(player); notify("Smart Bodyguard: Spawn 8"); break;
-        case 1:
-            clearAll(); g_autoRespawn = false; notify("Smart Bodyguard: Cleared");
-            break;
+        case 1: clearAll(); g_autoRespawn = false; notify("Smart Bodyguard: Cleared"); break;
         case 2: g_autoRespawn = !g_autoRespawn; break;
         case 3:
             g_escortEnabled = !g_escortEnabled;
@@ -391,12 +318,10 @@ static void slowTick(int player, int now) {
             if (g_autoRespawn && g_modelHash) spawnOne(player, i);
             continue;
         }
-
         if (g_invincible) {
             invoke<void>(joaat("SET_ENTITY_HEALTH"), bg, 10000, 0);
             invoke<void>(joaat("SET_ENTITY_INVINCIBLE"), bg, true);
         }
-
         invoke<void>(joaat("SET_PED_AS_GROUP_MEMBER"), bg, group);
 
         Vec3 bPos = invoke<Vec3>(joaat("GET_ENTITY_COORDS"), bg, true);
@@ -468,46 +393,41 @@ static void slowTick(int player, int now) {
         }
     }
 
-    if (g_worldGetAllPeds) {
-        int peds[256];
-        int count = g_worldGetAllPeds(peds, 256);
-        if (count > 256) count = 256;
-        for (int k = 0; k < count; ++k) {
-            int p = peds[k];
-            if (p == 0 || p == player || isGuard(p)) continue;
-            if (invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), p, true)) continue;
-
-            Vec3 ePos = invoke<Vec3>(joaat("GET_ENTITY_COORDS"), p, true);
-            float de = dist3(ePos, pPos);
-            if (de > 80.0f) continue;
-
-            int rel = invoke<int>(joaat("GET_RELATIONSHIP_BETWEEN_PEDS"), p, player);
-            bool hostile = rel >= 4
-                || invoke<bool>(joaat("IS_PED_IN_COMBAT"), p, player)
-                || (invoke<bool>(joaat("IS_PED_SHOOTING"), p) && de < 50.0f)
-                || invoke<bool>(joaat("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY"), player, p, true)
-                || invoke<bool>(joaat("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY"), p, player, true);
-            if (!hostile) continue;
-
-            for (int i = 0; i < MAX_GUARDS; ++i) {
-                int bg = g_guards[i];
-                if (!bg || !invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg)) continue;
-                if (invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), bg, true)) continue;
-                if (invoke<bool>(joaat("IS_PED_IN_COMBAT"), bg, p)) continue;
-                invoke<void>(joaat("TASK_COMBAT_PED"), bg, p, 0, 16);
-            }
+    int peds[256];
+    int count = worldGetAllPeds(peds, 256);
+    if (count > 256) count = 256;
+    for (int k = 0; k < count; ++k) {
+        int p = peds[k];
+        if (p == 0 || p == player || isGuard(p)) continue;
+        if (invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), p, true)) continue;
+        Vec3 ePos = invoke<Vec3>(joaat("GET_ENTITY_COORDS"), p, true);
+        float de = dist3(ePos, pPos);
+        if (de > 80.0f) continue;
+        int rel = invoke<int>(joaat("GET_RELATIONSHIP_BETWEEN_PEDS"), p, player);
+        bool hostile = rel >= 4
+            || invoke<bool>(joaat("IS_PED_IN_COMBAT"), p, player)
+            || (invoke<bool>(joaat("IS_PED_SHOOTING"), p) && de < 50.0f)
+            || invoke<bool>(joaat("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY"), player, p, true)
+            || invoke<bool>(joaat("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY"), p, player, true);
+        if (!hostile) continue;
+        for (int i = 0; i < MAX_GUARDS; ++i) {
+            int bg = g_guards[i];
+            if (!bg || !invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg)) continue;
+            if (invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), bg, true)) continue;
+            if (invoke<bool>(joaat("IS_PED_IN_COMBAT"), bg, p)) continue;
+            invoke<void>(joaat("TASK_COMBAT_PED"), bg, p, 0, 16);
         }
     }
 }
 
-static void ScriptLoop() {
+static void ThreadBodyguardMain() {
     initOffsets();
 
     int player = 0;
     while (true) {
         player = invoke<int>(joaat("PLAYER_PED_ID"));
         if (player != 0 && invoke<bool>(joaat("DOES_ENTITY_EXIST"), player)) break;
-        g_scriptWait(100);
+        scriptWait(100);
     }
 
     notify("Smart Bodyguard: Loaded");
@@ -517,7 +437,7 @@ static void ScriptLoop() {
         uint64_t h = joaat(n);
         invoke<void>(joaat("REQUEST_MODEL"), h);
         for (int i = 0; i < 100 && !invoke<bool>(joaat("HAS_MODEL_LOADED"), h); ++i)
-            g_scriptWait(10);
+            scriptWait(10);
         if (invoke<bool>(joaat("HAS_MODEL_LOADED"), h)) { g_modelHash = h; break; }
     }
 
@@ -525,7 +445,7 @@ static void ScriptLoop() {
         uint64_t h = joaat("granger");
         invoke<void>(joaat("REQUEST_MODEL"), h);
         for (int i = 0; i < 50 && !invoke<bool>(joaat("HAS_MODEL_LOADED"), h); ++i)
-            g_scriptWait(10);
+            scriptWait(10);
         if (invoke<bool>(joaat("HAS_MODEL_LOADED"), h)) g_escortModelHash = h;
     }
 
@@ -569,14 +489,11 @@ static void ScriptLoop() {
             bool down = keyEdge(VK_DOWN, prevDown) || ctrlPressed(187) || ctrlPressed(173);
             if (up) g_menuIndex = (g_menuIndex + itemCount - 1) % itemCount;
             if (down) g_menuIndex = (g_menuIndex + 1) % itemCount;
-
             bool select = keyEdge(VK_RETURN, prevEnter) || ctrlPressed(176) || ctrlPressed(191) || ctrlPressed(201);
             bool close = keyEdge(VK_BACK, prevBack) || keyEdge(VK_ESCAPE, prevEsc)
                 || ctrlPressed(177) || ctrlPressed(194) || ctrlPressed(202);
-
             if (select) handleMenuSelect(player);
             if (close) g_menuOpen = false;
-
             invoke<void>(joaat("DISABLE_ALL_CONTROL_ACTIONS"), 0);
             drawMenu();
         }
@@ -586,43 +503,32 @@ static void ScriptLoop() {
             slowTick(player, now);
         }
 
-        g_scriptWait(0);
+        scriptWait(0);
     }
 }
 
-static DWORD WINAPI WaitThread(LPVOID) {
-    for (int i = 0; i < 600 && !g_registered; ++i) {
-        if (initHook() && g_self && g_scriptRegister) {
-            g_registered = true;
-            g_scriptRegister(g_self, ScriptLoop);
-            return 0;
-        }
-        Sleep(100);
-    }
-    return 0;
+static void ThreadDummy() {
+    while (true) scriptWait(1000);
 }
 
-static void StartScript() {
-    if (g_registered) return;
-    if (!g_self) {
-        GetModuleHandleExA(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            (LPCSTR)&StartScript, &g_self);
-    }
-    CreateThread(nullptr, 0, WaitThread, nullptr, 0, nullptr);
+static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
+    BYTE is_extended, BYTE is_with_alt, BYTE is_with_ctrl, BYTE is_with_shift) {
+    (void)key; (void)repeats; (void)scan_code; (void)is_extended;
+    (void)is_with_alt; (void)is_with_ctrl; (void)is_with_shift;
 }
 
-extern "C" __declspec(dllexport) void ScriptMain() {
-    StartScript();
-}
-
-BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
-    if (reason == DLL_PROCESS_ATTACH) {
-        DisableThreadLibraryCalls(hinst);
-        g_self = hinst;
-        StartScript();
-    } else if (reason == DLL_PROCESS_DETACH) {
-        if (g_scriptUnregister && g_self) g_scriptUnregister(g_self);
+BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved) {
+    switch (reason) {
+        case DLL_PROCESS_ATTACH:
+            DisableThreadLibraryCalls(hInstance);
+            scriptRegister(hInstance, ThreadBodyguardMain);
+            scriptRegisterAdditionalThread(hInstance, ThreadDummy);
+            keyboardHandlerRegister(OnKeyboardMessage);
+            break;
+        case DLL_PROCESS_DETACH:
+            keyboardHandlerUnregister(OnKeyboardMessage);
+            scriptUnregister(hInstance);
+            break;
     }
     return TRUE;
 }
