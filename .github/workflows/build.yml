@@ -20,7 +20,7 @@ jobs:
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Create ScriptHookV import library (unmangled C ABI)
+      - name: Create ScriptHookV import library
         shell: cmd
         run: |
           echo LIBRARY ScriptHookV.dll> ScriptHookV.def
@@ -48,4 +48,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add SmartBodyguard.asi
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi (WAIT native, no scriptWait) [skip ci]" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi (F5 keyboard handler fix) [skip ci]" && git push)
