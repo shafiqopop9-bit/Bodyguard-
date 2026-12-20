@@ -1,7 +1,9 @@
 // SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MT)
-// Dynamic ScriptHookV resolution using exact MSVC-mangled names (same ABI as
+// Dynamic ScriptHookV resolution (exact MSVC-mangled names, same ABI as
 // Simple Trainer / MenyooSP / Bodyguard Menu 1.7).
-// No import library needed; no .def file.
+// Auto-spawns 8 bodyguards + escort Granger, auto-opens menu.
+// F5 / F1 / F8 / Num5 / Num0 / Controller Y = toggle menu.
+// F9 = spawn 8, F10 = clear.
 
 #include <windows.h>
 #include <cstdint>
@@ -15,7 +17,7 @@
 
 typedef UINT64* PUINT64;
 
-// Correct SDK keyboard handler signature: last four params are BOOL (int)
+// Correct ScriptHookV keyboard handler: last 4 params are BOOL (int)
 typedef void (*KeyboardHandler)(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now);
 
@@ -141,10 +143,14 @@ static bool ctrlPressed(int ctrl) {
         || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 0, ctrl);
 }
 
+static bool isMenuToggle() {
+    return keyEdge(VK_F5) || keyEdge(VK_F1) || keyEdge(VK_F8)
+        || keyEdge(VK_NUMPAD5) || keyEdge(VK_NUMPAD0);
+}
+
 static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now) {
-    (void)repeats; (void)scan_code; (void)is_extended;
-    (void)is_with_alt;
+    (void)repeats; (void)scan_code; (void)is_extended; (void)is_with_alt;
     if (key < 256 && !was_down_before && !is_up_now) {
         g_keyPressed[key] = true;
     }
@@ -324,6 +330,17 @@ static void drawText(const char* text, float x, float y, float scale,
 }
 
 static void drawMenu() {
+    static int lastNotify = 0;
+    int now = invoke<int>(joaat("GET_GAME_TIMER"));
+    if (now - lastNotify > 1500) {
+        lastNotify = now;
+        char msg[160];
+        std::snprintf(msg, sizeof msg,
+            "MENU %d/7: Spawn|Clear|Respawn|Escort|Invinc|Kill|Close  [F9 SPAWN, F10 CLEAR]",
+            g_menuIndex + 1);
+        notify(msg);
+    }
+
     const float x = 0.45f, w = 0.52f, top = 0.14f, rowH = 0.045f;
     const int itemCount = 7;
 
@@ -358,7 +375,7 @@ static void drawMenu() {
         }
     }
 
-    drawText("F5/F8: Menu | Up/Down: Move | Enter: Select | Backspace/Esc: Close | F9: Spawn | F10: Clear",
+    drawText("F5/F1/F8: Menu | Up/Down: Move | Enter: Select | Backspace/Esc: Close | F9: Spawn | F10: Clear",
              x, top + 0.11f + itemCount * rowH, 0.19f, 215, 215, 215, 255, true);
 }
 
@@ -565,11 +582,17 @@ static void ScriptLoop() {
     while (true) {
         int now = invoke<int>(joaat("GET_GAME_TIMER"));
 
-        // F5 / F8 / Controller Y = Menu toggle
-        if (keyEdge(VK_F5) || keyEdge(VK_F8)) {
+        // Menu toggle: F5 / F1 / F8 / Num5 / Num0 / Controller Y
+        if (isMenuToggle()) {
             g_menuOpen = !g_menuOpen;
-            if (g_menuOpen) g_menuIndex = 0;
+            if (g_menuOpen) {
+                g_menuIndex = 0;
+                notify("Smart Bodyguard MENU OPEN - Up/Down = move, Num5/Enter = select, Num0 = close");
+            } else {
+                notify("Smart Bodyguard MENU CLOSED");
+            }
         }
+
         static bool yPrev = false;
         bool yNow = ctrlPressed(192) || ctrlPressed(204);
         if (yNow && !yPrev) {
