@@ -1,4 +1,4 @@
-name: Build Smart Bodyguard ASI
+name: Build Smart Bodyguard ASI (MSVC)
 
 on:
   push:
@@ -10,38 +10,31 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
 
-      - name: Install MinGW-w64
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y g++-mingw-w64-x86-64
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Create ScriptHookV import library
+        shell: cmd
         run: |
-          cat > ScriptHookV.def << 'EOF'
-          LIBRARY ScriptHookV.dll
-          EXPORTS
-              scriptRegister
-              scriptUnregister
-              scriptWait
-              nativeInit
-              nativePush64
-              nativeCall
-          EOF
-          x86_64-w64-mingw32-dlltool -d ScriptHookV.def -l libScriptHookV.a
+          echo LIBRARY ScriptHookV.dll > ScriptHookV.def
+          echo EXPORTS >> ScriptHookV.def
+          echo   scriptRegister >> ScriptHookV.def
+          echo   scriptWait >> ScriptHookV.def
+          echo   nativeInit >> ScriptHookV.def
+          echo   nativePush64 >> ScriptHookV.def
+          echo   nativeCall >> ScriptHookV.def
+          lib /def:ScriptHookV.def /out:ScriptHookV.lib /machine:x64
 
       - name: Compile SmartBodyguard.asi
+        shell: cmd
         run: |
-          x86_64-w64-mingw32-g++ -O2 -std=c++17 -shared -static \
-            -static-libgcc -static-libstdc++ \
-            -o SmartBodyguard.asi src/main.cpp \
-            -L. -lScriptHookV \
-            -Wl,--kill-at
+          cl /LD /O2 /std:c++17 /EHsc /MT /D_WINDLL src\main.cpp /link /LIBPATH:. ScriptHookV.lib /OUT:SmartBodyguard.asi
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -50,8 +43,9 @@ jobs:
           path: SmartBodyguard.asi
 
       - name: Commit ASI
+        shell: cmd
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add SmartBodyguard.asi
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi [skip ci]" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi (MSVC) [skip ci]" && git push)
