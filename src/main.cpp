@@ -1,7 +1,6 @@
-
 // SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MT)
-// Statically imports keyboardHandlerRegister so on-screen F5 reaches OnKeyboardMessage.
-// No auto-spawn. F5 opens/closes Smart Bodyguard Menu.
+// No auto-spawn, no startup model loading, minimal natives per frame (60 FPS).
+// F5 opens/closes menu. F9 spawns 8 guards + escort car. F10 clears.
 
 #include <windows.h>
 #include <cstdint>
@@ -18,7 +17,6 @@ typedef UINT64* PUINT64;
 typedef void (*KeyboardHandler)(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now);
 
-// Standard ScriptHookV C ABI imports (unmangled, same as Simple Trainer / MenyooSP)
 extern "C" {
     __declspec(dllimport) void scriptRegister(HMODULE module, void(*LP_SCRIPT_MAIN)());
     __declspec(dllimport) void scriptUnregister(HMODULE module);
@@ -113,19 +111,13 @@ static bool keyEdge(int vk) {
     return pressed || consumeKey(vk);
 }
 
-static bool ctrlPressed(int ctrl) {
-    return invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, ctrl)
-        || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 0, ctrl);
-}
-
 static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now) {
     (void)repeats; (void)is_extended; (void)is_with_alt;
     if (key < 256 && !is_up_now) {
         g_keyPressed[key] = true;
     }
-    // Safety: F5 scan code is 0x3F
-    if (scan_code == 0x3F && !is_up_now) {
+    if (scan_code == 0x3F && !is_up_now) { // F5 scan code safety
         g_keyPressed[VK_F5] = true;
     }
 }
@@ -142,8 +134,12 @@ static bool g_invincible = true;
 static bool g_intelligentKill = true;
 static bool g_menuOpen = false;
 static int g_menuIndex = 0;
-static int g_lastSlow = 0;
-static int g_lastEscortTask = 0;
+
+static bool g_pendingSpawn = false;
+static bool g_pendingEscort = false;
+static int g_modelAttempt = 0;
+static DWORD g_modelRequestTime = 0;
+static int g_aliveCount = 0;
 
 static bool isGuard(int ped) {
     for (int i = 0; i < MAX_GUARDS; ++i)
@@ -161,13 +157,20 @@ static void initOffsets() {
     }
 }
 
-static uint32_t loadModel(const char* name) {
-    uint32_t h = joaat(name);
-    invoke<void>(joaat("REQUEST_MODEL"), h);
-    for (int i = 0; i < 200 && !invoke<bool>(joaat("HAS_MODEL_LOADED"), h); ++i)
-        waitMs(10);
-    return invoke<bool>(joaat("HAS_MODEL_LOADED"), h) ? h : 0;
-}
+static const char* GUARD_MODELS[] = {
+    "s_m_y_blackops_01",
+    "s_m_y_swat_01",
+    "s_m_y_cop_01",
+    "a_m_y_business_01",
+    "player_zero"
+};
+
+static const char* ESCORT_MODELS[] = {
+    "granger",
+    "baller2",
+    "patriot",
+    "buffalo3"
+};
 
 static int findFreePassengerSeat(int veh) {
     int maxPass = invoke<int>(joaat("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS"), veh);
@@ -246,7 +249,6 @@ static void spawnEscort(int pVeh, int player) {
     invoke<void>(joaat("SET_ENTITY_INVINCIBLE"), v, true);
     invoke<void>(joaat("SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED"), v, false);
     g_escortVeh = v;
-    g_lastEscortTask = 0;
 }
 
 static int spawnOne(int player, int i) {
@@ -289,6 +291,7 @@ static void clearAll() {
         invoke<void>(joaat("DELETE_VEHICLE"), &v);
     }
     g_escortVeh = 0;
+    g_aliveCount = 0;
 }
 
 static void drawText(const char* text, float x, float y, float scale,
@@ -304,20 +307,7 @@ static void drawText(const char* text, float x, float y, float scale,
 }
 
 static void drawMenu() {
-    static int lastNotify = 0;
-    static int lastIdx = -1;
-    int now = invoke<int>(joaat("GET_GAME_TIMER"));
-    if (now - lastNotify > 500 || lastIdx != g_menuIndex) {
-        lastNotify = now;
-        lastIdx = g_menuIndex;
-        char msg[160];
-        std::snprintf(msg, sizeof msg,
-            "MENU %d/7: Spawn|Clear|Respawn|Escort|Invinc|Kill|Close [Num8/2 Move, Num5 Select, Num0 Close]",
-            g_menuIndex + 1);
-        notify(msg);
-    }
-
-    const float x = 0.26f, w = 0.44f, top = 0.10f, rowH = 0.042f;
+    const float x = 0.25f, w = 0.44f, top = 0.10f, rowH = 0.042f;
     const int itemCount = 7;
 
     invoke<void>(joaat("DRAW_RECT"), x, top + 0.02f, w, 0.05f, 20, 80, 160, 245, false);
@@ -350,25 +340,41 @@ static void drawMenu() {
         }
     }
 
-    drawText("F5: Menu | Num8/Num2: Move | Num5: Select | Num0: Close | F9: Spawn | F10: Clear",
+    drawText("F5: Menu | Num8/2: Move | Num5: Select | Num0: Close | F9: Spawn | F10: Clear",
              x, top + 0.10f + itemCount * rowH, 0.17f, 215, 215, 215, 255, true);
+}
+
+static void notifyMenuState() {
+    const char* names[7] = {
+        "Spawn 8 Bodyguards + Escort",
+        "Clear Bodyguards",
+        "Auto-Respawn",
+        "Escort Car",
+        "Invincible",
+        "Intelligent Kill",
+        "Close Menu"
+    };
+    char msg[128];
+    std::snprintf(msg, sizeof msg, "MENU %d/7: %s", g_menuIndex + 1, names[g_menuIndex]);
+    notify(msg);
 }
 
 static void handleMenuSelect(int player) {
     switch (g_menuIndex) {
         case 0:
-            spawnMissing(player);
-            if (g_escortEnabled && g_escortModelHash && g_escortVeh == 0)
-                spawnEscort(0, player);
-            notify("Smart Bodyguard: Spawn 8 + Escort");
+            g_pendingSpawn = true;
+            g_autoRespawn = true;
+            notify("Smart Bodyguard: Spawning 8...");
             break;
         case 1:
             clearAll();
+            g_pendingSpawn = false;
             g_autoRespawn = false;
             notify("Smart Bodyguard: Cleared");
             break;
         case 2:
             g_autoRespawn = !g_autoRespawn;
+            notifyMenuState();
             break;
         case 3:
             g_escortEnabled = !g_escortEnabled;
@@ -378,6 +384,7 @@ static void handleMenuSelect(int player) {
                 invoke<void>(joaat("DELETE_VEHICLE"), &v);
                 g_escortVeh = 0;
             }
+            notifyMenuState();
             break;
         case 4:
             g_invincible = !g_invincible;
@@ -386,30 +393,105 @@ static void handleMenuSelect(int player) {
                 if (bg && invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg))
                     invoke<void>(joaat("SET_ENTITY_INVINCIBLE"), bg, g_invincible);
             }
+            notifyMenuState();
             break;
         case 5:
             g_intelligentKill = !g_intelligentKill;
+            notifyMenuState();
             break;
         case 6:
             g_menuOpen = false;
+            notify("Smart Bodyguard MENU CLOSED");
             break;
     }
 }
 
-static void slowTick(int player, int now) {
+static void processPendingSpawn(int player, DWORD now) {
+    if (!g_pendingSpawn && !g_pendingEscort) return;
+
+    if (g_pendingSpawn) {
+        if (g_modelHash == 0) {
+            if (g_modelAttempt >= 5) {
+                g_pendingSpawn = false;
+                notify("Smart Bodyguard: Model load failed");
+                return;
+            }
+            g_modelHash = joaat(GUARD_MODELS[g_modelAttempt]);
+            invoke<void>(joaat("REQUEST_MODEL"), g_modelHash);
+            g_modelRequestTime = now;
+            g_modelAttempt++;
+            return;
+        }
+
+        bool loaded = invoke<bool>(joaat("HAS_MODEL_LOADED"), g_modelHash);
+        if (!loaded) {
+            if (now - g_modelRequestTime > 2000) {
+                g_modelHash = 0; // try next fallback model
+            } else {
+                invoke<void>(joaat("REQUEST_MODEL"), g_modelHash);
+            }
+            return;
+        }
+
+        int n = spawnMissing(player);
+        g_aliveCount = n;
+        g_pendingSpawn = false;
+        g_modelAttempt = 0;
+
+        if (g_escortEnabled && g_escortVeh == 0) {
+            g_pendingEscort = true;
+        }
+        if (n > 0) notify("Smart Bodyguard: 8 Guards Spawned");
+    }
+
+    if (g_pendingEscort && g_escortEnabled) {
+        if (g_escortModelHash == 0) {
+            if (g_modelAttempt >= 4) {
+                g_pendingEscort = false;
+                return;
+            }
+            g_escortModelHash = joaat(ESCORT_MODELS[g_modelAttempt]);
+            invoke<void>(joaat("REQUEST_MODEL"), g_escortModelHash);
+            g_modelRequestTime = now;
+            g_modelAttempt++;
+            return;
+        }
+        if (!invoke<bool>(joaat("HAS_MODEL_LOADED"), g_escortModelHash)) {
+            if (now - g_modelRequestTime > 2000) {
+                g_escortModelHash = 0;
+            } else {
+                invoke<void>(joaat("REQUEST_MODEL"), g_escortModelHash);
+            }
+            return;
+        }
+        spawnEscort(0, player);
+        g_pendingEscort = false;
+        g_modelAttempt = 0;
+    }
+}
+
+static void slowTick(int player, DWORD now) {
+    processPendingSpawn(player, now);
+
+    if (g_aliveCount == 0) return; // zero natives when no guards alive
+
     Vec3 pPos = invoke<Vec3>(joaat("GET_ENTITY_COORDS"), player, true);
     bool pInVeh = invoke<bool>(joaat("IS_PED_IN_ANY_VEHICLE"), player, false);
     int pVeh = pInVeh ? invoke<int>(joaat("GET_VEHICLE_PED_IS_IN"), player, false) : 0;
     int group = invoke<int>(joaat("GET_PLAYER_GROUP"), 0);
+    int aliveNow = 0;
 
     for (int i = 0; i < MAX_GUARDS; ++i) {
         int bg = g_guards[i];
         bool alive = bg != 0 && invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg)
             && !invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), bg, true);
         if (!alive) {
-            if (g_autoRespawn && g_modelHash) spawnOne(player, i);
+            if (g_autoRespawn && g_modelHash && invoke<bool>(joaat("HAS_MODEL_LOADED"), g_modelHash))
+                spawnOne(player, i);
             continue;
         }
+        aliveNow++;
+
         if (g_invincible) {
             invoke<void>(joaat("SET_ENTITY_HEALTH"), bg, 10000, 0);
             invoke<void>(joaat("SET_ENTITY_INVINCIBLE"), bg, true);
@@ -426,14 +508,10 @@ static void slowTick(int player, int now) {
                 int seat = findFreePassengerSeat(pVeh);
                 if (seat != -1 && d < 60.0f) {
                     invoke<void>(joaat("TASK_ENTER_VEHICLE"), bg, pVeh, -1, seat, 2.0f, 1, 0);
-                } else if (g_escortEnabled && g_escortModelHash) {
-                    if (g_escortVeh == 0 || !invoke<bool>(joaat("DOES_ENTITY_EXIST"), g_escortVeh))
-                        spawnEscort(pVeh, player);
-                    if (g_escortVeh != 0) {
-                        int es = findFreeSeatIncludingDriver(g_escortVeh);
-                        if (es != -999)
-                            invoke<void>(joaat("SET_PED_INTO_VEHICLE"), bg, g_escortVeh, es);
-                    }
+                } else if (g_escortEnabled && g_escortVeh != 0) {
+                    int es = findFreeSeatIncludingDriver(g_escortVeh);
+                    if (es != -999)
+                        invoke<void>(joaat("SET_PED_INTO_VEHICLE"), bg, g_escortVeh, es);
                 }
             } else {
                 invoke<void>(joaat("SET_PED_COMBAT_ATTRIBUTES"), bg, 3, false);
@@ -450,45 +528,24 @@ static void slowTick(int player, int now) {
             }
         }
     }
+    g_aliveCount = aliveNow;
 
     if (g_escortVeh != 0) {
         if (!invoke<bool>(joaat("DOES_ENTITY_EXIST"), g_escortVeh)) {
             g_escortVeh = 0;
-        } else if (!pInVeh) {
-            bool anyInside = false;
-            for (int i = 0; i < MAX_GUARDS; ++i) {
-                int bg = g_guards[i];
-                if (bg && invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg)
-                    && invoke<bool>(joaat("IS_PED_IN_VEHICLE"), bg, g_escortVeh, false))
-                    anyInside = true;
-            }
-            if (anyInside) {
-                for (int i = 0; i < MAX_GUARDS; ++i) {
-                    int bg = g_guards[i];
-                    if (bg && invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg)
-                        && invoke<bool>(joaat("IS_PED_IN_VEHICLE"), bg, g_escortVeh, false))
-                        invoke<void>(joaat("TASK_LEAVE_VEHICLE"), bg, g_escortVeh, 0);
-                }
-            } else {
-                int v = g_escortVeh;
-                invoke<void>(joaat("SET_ENTITY_AS_MISSION_ENTITY"), v, true, true);
-                invoke<void>(joaat("DELETE_VEHICLE"), &v);
-                g_escortVeh = 0;
-            }
-        } else {
+        } else if (pInVeh && pVeh != 0) {
             int driver = invoke<int>(joaat("GET_PED_IN_VEHICLE_SEAT"), g_escortVeh, -1, false);
-            if (driver != 0 && isGuard(driver) && now - g_lastEscortTask >= 2000) {
-                g_lastEscortTask = now;
+            if (driver != 0 && isGuard(driver)) {
                 invoke<void>(joaat("TASK_VEHICLE_ESCORT"), driver, g_escortVeh, pVeh,
                     -1, 25.0f, 786603, 12.0f, 0, 0.0f);
             }
         }
     }
 
-    if (g_intelligentKill && g_worldGetAllPeds) {
-        int peds[256];
-        int count = g_worldGetAllPeds(peds, 256);
-        if (count > 256) count = 256;
+    if (g_intelligentKill && g_worldGetAllPeds && aliveNow > 0) {
+        int peds[128];
+        int count = g_worldGetAllPeds(peds, 128);
+        if (count > 128) count = 128;
         for (int k = 0; k < count; ++k) {
             int p = peds[k];
             if (p == 0 || p == player || isGuard(p)) continue;
@@ -521,10 +578,8 @@ typedef BOOL (WINAPI *K32EnumProcessModules_t)(HANDLE, HMODULE*, DWORD, LPDWORD)
 
 static void ResolveWorldGetAllPeds() {
     if (g_worldGetAllPeds) return;
-
     HMODULE shv = GetModuleHandleA("ScriptHookV.dll");
     if (shv) g_worldGetAllPeds = (worldGetAllPeds_t)GetProcAddress(shv, "worldGetAllPeds");
-
     if (g_worldGetAllPeds) return;
 
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
@@ -557,84 +612,62 @@ static void ScriptMain() {
         waitMs(100);
     }
 
-    notify("Smart Bodyguard: Loaded (Press F5 = Menu)");
-
-    const char* models[] = {
-        "s_m_y_blackops_01",
-        "s_m_y_swat_01",
-        "s_m_y_cop_01",
-        "a_m_y_business_01",
-        "mp_m_freemode_01",
-        "player_zero"
-    };
-    for (const char* n : models) {
-        uint32_t h = loadModel(n);
-        if (h != 0) { g_modelHash = h; break; }
-    }
-
-    g_escortModelHash = loadModel("granger");
-    if (g_escortModelHash == 0) g_escortModelHash = loadModel("baller2");
-    if (g_escortModelHash == 0) g_escortModelHash = loadModel("patriot");
+    notify("Smart Bodyguard: Loaded (F5 = Menu)");
 
     g_menuOpen = false;
     g_menuIndex = 0;
+    DWORD lastSlow = GetTickCount();
 
     while (true) {
-        int now = invoke<int>(joaat("GET_GAME_TIMER"));
-
-        // F5 / F1 / F8 / Num5 / Num0 / Controller Y or D-Pad Right = toggle menu
-        bool toggle = keyEdge(VK_F5) || keyEdge(VK_F1) || keyEdge(VK_F8)
-            || keyEdge(VK_NUMPAD5) || keyEdge(VK_NUMPAD0);
-
-        static bool yPrev = false;
-        bool yNow = ctrlPressed(192) || ctrlPressed(204) || ctrlPressed(23) || ctrlPressed(75);
-        if (yNow && !yPrev) toggle = true;
-        yPrev = yNow;
-
-        static bool dpadRightPrev = false;
-        bool dpadRightNow = ctrlPressed(175);
-        if (dpadRightNow && !dpadRightPrev) toggle = true;
-        dpadRightPrev = dpadRightNow;
-
-        if (toggle) {
+        // Menu toggle: F5 (also F1/F8/Num5/Num0)
+        if (keyEdge(VK_F5) || keyEdge(VK_F1) || keyEdge(VK_F8)
+            || keyEdge(VK_NUMPAD5) || keyEdge(VK_NUMPAD0)) {
             g_menuOpen = !g_menuOpen;
             if (g_menuOpen) {
                 g_menuIndex = 0;
-                notify("Smart Bodyguard MENU OPEN - Num8/2 Move, Num5 Select, Num0 Close");
+                notify("Smart Bodyguard MENU OPEN (Num8/2 Move, Num5 Select, Num0 Close)");
+                notifyMenuState();
             } else {
                 notify("Smart Bodyguard MENU CLOSED");
             }
         }
 
         if (keyEdge(VK_F9)) {
-            spawnMissing(player);
-            if (g_escortEnabled && g_escortModelHash && g_escortVeh == 0)
-                spawnEscort(0, player);
-            notify("Smart Bodyguard: Spawn 8 (F9)");
+            g_pendingSpawn = true;
+            g_autoRespawn = true;
+            notify("Smart Bodyguard: Spawning 8...");
         }
         if (keyEdge(VK_F10)) {
             clearAll();
+            g_pendingSpawn = false;
             g_autoRespawn = false;
             notify("Smart Bodyguard: Cleared (F10)");
         }
 
         if (g_menuOpen) {
             const int itemCount = 7;
-            if (keyEdge(VK_UP) || keyEdge(VK_NUMPAD8) || ctrlPressed(172) || ctrlPressed(188))
+            if (keyEdge(VK_UP) || keyEdge(VK_NUMPAD8)) {
                 g_menuIndex = (g_menuIndex + itemCount - 1) % itemCount;
-            if (keyEdge(VK_DOWN) || keyEdge(VK_NUMPAD2) || ctrlPressed(173) || ctrlPressed(187))
+                notifyMenuState();
+            }
+            if (keyEdge(VK_DOWN) || keyEdge(VK_NUMPAD2)) {
                 g_menuIndex = (g_menuIndex + 1) % itemCount;
-
-            if (keyEdge(VK_RETURN) || keyEdge(VK_NUMPAD5) || ctrlPressed(176) || ctrlPressed(191) || ctrlPressed(201))
+                notifyMenuState();
+            }
+            if (keyEdge(VK_RETURN) || keyEdge(VK_NUMPAD5)) {
                 handleMenuSelect(player);
-            if (keyEdge(VK_BACK) || keyEdge(VK_ESCAPE) || keyEdge(VK_NUMPAD0) || ctrlPressed(177) || ctrlPressed(194) || ctrlPressed(202))
+            }
+            if (keyEdge(VK_BACK) || keyEdge(VK_ESCAPE) || keyEdge(VK_NUMPAD0)) {
                 g_menuOpen = false;
+                notify("Smart Bodyguard MENU CLOSED");
+            }
 
             drawMenu();
         }
 
-        if (now - g_lastSlow >= 250) {
-            g_lastSlow = now;
+        DWORD now = GetTickCount();
+        if (now - lastSlow >= 250) {
+            lastSlow = now;
             slowTick(player, now);
         }
 
