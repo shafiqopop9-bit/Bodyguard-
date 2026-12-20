@@ -1,9 +1,6 @@
 // SmartBodyguard.asi — 5★ Port / GTA V iOS (MSVC x64, /MT)
-// Dynamic ScriptHookV resolution (exact MSVC-mangled names, same ABI as
-// Simple Trainer / MenyooSP / Bodyguard Menu 1.7).
-// Auto-spawns 8 bodyguards + escort Granger, auto-opens menu.
-// F5 / F1 / F8 / Num5 / Num0 / Controller Y = toggle menu.
-// F9 = spawn 8, F10 = clear.
+// No auto-spawn. F5 opens Smart Bodyguard Menu.
+// Dynamic ScriptHookV resolution (MSVC-mangled names, same as TrainerV/MenyooSP).
 
 #include <windows.h>
 #include <cstdint>
@@ -16,8 +13,6 @@
 #pragma comment(lib, "user32.lib")
 
 typedef UINT64* PUINT64;
-
-// Correct ScriptHookV keyboard handler: last 4 params are BOOL (int)
 typedef void (*KeyboardHandler)(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now);
 
@@ -138,16 +133,6 @@ static bool keyEdge(int vk) {
     return pressed || consumeKey(vk);
 }
 
-static bool ctrlPressed(int ctrl) {
-    return invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, ctrl)
-        || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 0, ctrl);
-}
-
-static bool isMenuToggle() {
-    return keyEdge(VK_F5) || keyEdge(VK_F1) || keyEdge(VK_F8)
-        || keyEdge(VK_NUMPAD5) || keyEdge(VK_NUMPAD0);
-}
-
 static void OnKeyboardMessage(DWORD key, WORD repeats, BYTE scan_code,
     BOOL is_extended, BOOL is_with_alt, BOOL was_down_before, BOOL is_up_now) {
     (void)repeats; (void)scan_code; (void)is_extended; (void)is_with_alt;
@@ -162,14 +147,15 @@ static float g_offX[MAX_GUARDS], g_offY[MAX_GUARDS];
 static uint32_t g_modelHash = 0;
 static uint32_t g_escortModelHash = 0;
 static int g_escortVeh = 0;
-static bool g_autoRespawn = true;
+static bool g_autoRespawn = false;
 static bool g_escortEnabled = true;
 static bool g_invincible = true;
 static bool g_intelligentKill = true;
-static bool g_menuOpen = true;
+static bool g_menuOpen = false;
 static int g_menuIndex = 0;
 static int g_lastSlow = 0;
 static int g_lastEscortTask = 0;
+static bool g_spawnedOnce = false;
 
 static bool isGuard(int ped) {
     for (int i = 0; i < MAX_GUARDS; ++i)
@@ -375,7 +361,7 @@ static void drawMenu() {
         }
     }
 
-    drawText("F5/F1/F8: Menu | Up/Down: Move | Enter: Select | Backspace/Esc: Close | F9: Spawn | F10: Clear",
+    drawText("F5: Menu | Up/Down: Move | Enter: Select | Backspace/Esc: Close | F9: Spawn | F10: Clear",
              x, top + 0.11f + itemCount * rowH, 0.19f, 215, 215, 215, 255, true);
 }
 
@@ -551,8 +537,9 @@ static void ScriptLoop() {
         g_scriptWait(100);
     }
 
-    notify("Smart Bodyguard: Loaded");
+    notify("Smart Bodyguard: Loaded (F5 = Menu)");
 
+    // Preload models but DO NOT auto-spawn
     const char* models[] = {
         "s_m_y_blackops_01",
         "s_m_y_swat_01",
@@ -570,36 +557,22 @@ static void ScriptLoop() {
     if (g_escortModelHash == 0) g_escortModelHash = loadModel("baller2");
     if (g_escortModelHash == 0) g_escortModelHash = loadModel("patriot");
 
-    spawnMissing(player);
-    if (g_escortEnabled && g_escortModelHash) {
-        spawnEscort(0, player);
-    }
-    notify("Smart Bodyguard: 8 guards spawned");
-
-    g_menuOpen = true;
+    g_menuOpen = false;
     g_menuIndex = 0;
 
     while (true) {
         int now = invoke<int>(joaat("GET_GAME_TIMER"));
 
-        // Menu toggle: F5 / F1 / F8 / Num5 / Num0 / Controller Y
-        if (isMenuToggle()) {
+        // F5 = menu open/close
+        if (keyEdge(VK_F5)) {
             g_menuOpen = !g_menuOpen;
             if (g_menuOpen) {
                 g_menuIndex = 0;
-                notify("Smart Bodyguard MENU OPEN - Up/Down = move, Num5/Enter = select, Num0 = close");
+                notify("Smart Bodyguard MENU OPEN - Up/Down = move, Enter = select, Backspace/Esc = close");
             } else {
                 notify("Smart Bodyguard MENU CLOSED");
             }
         }
-
-        static bool yPrev = false;
-        bool yNow = ctrlPressed(192) || ctrlPressed(204);
-        if (yNow && !yPrev) {
-            g_menuOpen = !g_menuOpen;
-            if (g_menuOpen) g_menuIndex = 0;
-        }
-        yPrev = yNow;
 
         if (keyEdge(VK_F9)) {
             spawnMissing(player);
