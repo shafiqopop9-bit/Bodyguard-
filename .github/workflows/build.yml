@@ -1,4 +1,4 @@
-name: Build Smart Bodyguard Diagnostic
+name: Build Smart Bodyguard ASI (MSVC)
 
 on:
   push:
@@ -19,24 +19,27 @@ jobs:
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Create ScriptHookV import library
+      - name: Create minimal ScriptHookV import library
         shell: cmd
         run: |
           echo LIBRARY ScriptHookV.dll> ScriptHookV.def
           echo EXPORTS>> ScriptHookV.def
           echo   scriptRegister>> ScriptHookV.def
           echo   scriptWait>> ScriptHookV.def
+          echo   nativeInit>> ScriptHookV.def
+          echo   nativePush64>> ScriptHookV.def
+          echo   nativeCall>> ScriptHookV.def
           lib /def:ScriptHookV.def /out:ScriptHookV.lib /machine:x64
 
-      - name: Compile diagnostic ASI
+      - name: Compile SmartBodyguard.asi
         shell: cmd
         run: |
-          cl /LD /O2 /std:c++17 /EHsc /MT /D_WINDLL src\main.cpp /link /LIBPATH:. ScriptHookV.lib /OUT:SmartBodyguard.asi
+          cl /LD /O2 /std:c++17 /EHsc /MT /D_WINDLL src\main.cpp /link /LIBPATH:. ScriptHookV.lib user32.lib /OUT:SmartBodyguard.asi
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SmartBodyguard-diag
+          name: SmartBodyguard-asi
           path: SmartBodyguard.asi
 
       - name: Commit ASI
@@ -45,4 +48,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add SmartBodyguard.asi
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Diagnostic build [skip ci]" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi (Simple Trainer style) [skip ci]" && git push)
