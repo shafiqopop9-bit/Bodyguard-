@@ -1,4 +1,3 @@
-
 name: Build Smart Bodyguard ASI (MSVC)
 
 on:
@@ -26,9 +25,12 @@ jobs:
           echo LIBRARY ScriptHookV.dll> ScriptHookV.def
           echo EXPORTS>> ScriptHookV.def
           echo   scriptRegister>> ScriptHookV.def
+          echo   scriptUnregister>> ScriptHookV.def
           echo   nativeInit>> ScriptHookV.def
           echo   nativePush64>> ScriptHookV.def
           echo   nativeCall>> ScriptHookV.def
+          echo   keyboardHandlerRegister>> ScriptHookV.def
+          echo   keyboardHandlerUnregister>> ScriptHookV.def
           lib /def:ScriptHookV.def /out:ScriptHookV.lib /machine:x64
 
       - name: Compile SmartBodyguard.asi
@@ -48,4 +50,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add SmartBodyguard.asi
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi (F5 keyboard handler fix) [skip ci]" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi (static keyboardHandlerRegister) [skip ci]" && git push)
