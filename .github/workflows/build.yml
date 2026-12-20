@@ -22,19 +22,19 @@ jobs:
       - name: Create ScriptHookV import library
         shell: cmd
         run: |
-          echo LIBRARY ScriptHookV.dll > ScriptHookV.def
-          echo EXPORTS >> ScriptHookV.def
-          echo   scriptRegister >> ScriptHookV.def
-          echo   scriptWait >> ScriptHookV.def
-          echo   nativeInit >> ScriptHookV.def
-          echo   nativePush64 >> ScriptHookV.def
-          echo   nativeCall >> ScriptHookV.def
+          echo LIBRARY ScriptHookV.dll> ScriptHookV.def
+          echo EXPORTS>> ScriptHookV.def
+          echo   scriptRegister>> ScriptHookV.def
+          echo   scriptWait>> ScriptHookV.def
+          echo   nativeInit>> ScriptHookV.def
+          echo   nativePush64>> ScriptHookV.def
+          echo   nativeCall>> ScriptHookV.def
           lib /def:ScriptHookV.def /out:ScriptHookV.lib /machine:x64
 
       - name: Compile SmartBodyguard.asi
         shell: cmd
         run: |
-          cl /LD /O2 /std:c++17 /EHsc /MT /D_WINDLL src\main.cpp /link /LIBPATH:. ScriptHookV.lib /OUT:SmartBodyguard.asi
+          cl /LD /O2 /std:c++17 /EHsc /MT /D_WINDLL src\main.cpp /link /LIBPATH:. ScriptHookV.lib user32.lib /OUT:SmartBodyguard.asi
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
