@@ -1,4 +1,4 @@
-name: Build Smart Bodyguard ASI (MSVC)
+name: Build BodyguardSquadMod ASI (MSVC)
 
 on:
   push:
@@ -19,7 +19,7 @@ jobs:
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Create minimal ScriptHookV import library (4 proven exports)
+      - name: Create ScriptHookV import library (4 core exports)
         shell: cmd
         run: |
           echo LIBRARY ScriptHookV.dll> ScriptHookV.def
@@ -30,21 +30,21 @@ jobs:
           echo   nativeCall>> ScriptHookV.def
           lib /def:ScriptHookV.def /out:ScriptHookV.lib /machine:x64
 
-      - name: Compile SmartBodyguard.asi
+      - name: Compile BodyguardSquadMod.asi
         shell: cmd
         run: |
-          cl /LD /O2 /std:c++17 /EHsc /MT /D_WINDLL src\main.cpp /link /LIBPATH:. ScriptHookV.lib user32.lib /OUT:SmartBodyguard.asi
+          cl /LD /O2 /std:c++17 /EHsc /MT /D_WINDLL src\main.cpp /link /LIBPATH:. ScriptHookV.lib user32.lib /OUT:BodyguardSquadMod.asi
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SmartBodyguard-asi
-          path: SmartBodyguard.asi
+          name: BodyguardSquadMod-asi
+          path: BodyguardSquadMod.asi
 
       - name: Commit ASI
         shell: cmd
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add SmartBodyguard.asi
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi (4 imports only, F5 menu) [skip ci]" && git push)
+          git add BodyguardSquadMod.asi
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build BodyguardSquadMod.asi [skip ci]" && git push)
